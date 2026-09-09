@@ -782,6 +782,8 @@
 ;;; Disassemble memory of CODE from START-ADDRESS for LENGTH bytes
 ;;; calling FUNCTION on each instruction that has a PC-relative operand.
 ;;; If supplied, PREDICATE is used to filter out some function invocations.
+;;; Return NIL on success, or stop at the first unrecognized instruction
+;;; and return its offset. The caller must discard an incomplete scan.
 (defun scan-relative-operands
     (code start-address length dstate segment function
      &optional (predicate #'constantly-t))
@@ -835,12 +837,13 @@
                           (aver (eql (logand (sap-ref-8 sap (1- (dstate-cur-offs dstate))) #xF0)
                                      #x40))) ; expect a REX prefix
                         (funcall function (+ (dstate-cur-offs dstate) 2) operand inst)))))))))
-     segment dstate nil)))
+     segment dstate nil t)))
 
 ;;; A code signature (for purposes of the ICF pass) is a list of function
 ;;; signatures, each of which is cons of a vector of instruction bytes with some
 ;;; replaced by 0, plus an opaque set of integers that need to be compared for
 ;;; equality to test whether the blobs of code are functionally equivalent.
+;;; An undecodable component has no signature.
 (defun sb-vm::compute-code-signature (code dstate &aux result)
   (dotimes (i (code-n-entries code) result)
     (let* ((f (%code-entry-point code i))
@@ -857,11 +860,12 @@
           ;; movement due to GC, except during defrag). More than 32 bits might
           ;; be needed for the absolute EA, so we don't simply write it back
           ;; to the buffer, though at present 32 bits would in fact suffice.
-          (scan-relative-operands
-           code (sap-int fun-sap) len dstate
-           (make-memory-segment nil 0 0) ; will get start/length reassigned anyway
-           (lambda (offset operand inst)
-             (declare (ignore inst))
-             (setf operand-values (list* operand offset operand-values)
-                   (sap-ref-32 (vector-sap buffer) offset) 0)))))
+          (when (scan-relative-operands
+                 code (sap-int fun-sap) len dstate
+                 (make-memory-segment nil 0 0) ; will get start/length reassigned anyway
+                 (lambda (offset operand inst)
+                   (declare (ignore inst))
+                   (setf operand-values (list* operand offset operand-values)
+                         (sap-ref-32 (vector-sap buffer) offset) 0)))
+            (return-from sb-vm::compute-code-signature nil))))
       (push (cons buffer (coerce operand-values 'simple-vector)) result))))

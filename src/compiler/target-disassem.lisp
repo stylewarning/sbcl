@@ -563,7 +563,9 @@
 ;;; instructions which makes them print on the same line as the following
 ;;; instruction, outputting their INST-PRINT-NAME (unless that is NIL)
 ;;; before FUNCTION is called for the following instruction.
-(defun map-segment-instructions (function segment dstate &optional stream)
+;;; With STOP-ON-BOGUS, return the offset of the first unrecognized
+;;; instruction instead of skipping bytes and resuming. Otherwise return NIL.
+(defun map-segment-instructions (function segment dstate &optional stream stop-on-bogus)
   (declare (type function function)
            (type segment segment)
            (type disassem-state dstate)
@@ -609,6 +611,7 @@
                (setf prefix-p fun-prefix-p)
                (multiple-value-bind (inst len chunk) (find-inst raw-chunk ispace dstate)
                  (cond ((null inst)
+                        (when stop-on-bogus (return (dstate-cur-offs dstate)))
                         (handle-bogus-instruction stream dstate prefix-len)
                         (setf prefix-p nil))
                        ;; On x86, the pad bytes at the end of a simple-fun

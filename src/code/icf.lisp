@@ -362,8 +362,9 @@
             (when (cdr objects)
               (let (equivalences)
                 (setq objects
-                      (mapcar (lambda (x) (cons x (compute-code-signature x dstate)))
-                              objects))
+                      (loop for x in objects
+                            for signature = (compute-code-signature x dstate)
+                            when signature collect (cons x signature)))
                 (dolist (item objects)
                   (let ((found (assoc item equivalences
                                       :test (if preserve-docstrings

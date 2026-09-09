@@ -23,18 +23,17 @@
              ;; lambda to compute the instruction offset relative to the code base.
              ;; Defrag has already stuffed in forwarding pointers when it reads
              ;; this data, which makes code_header_words() inconvenient to use.
-             (scan-relative-operands
-              code (sap-int sap) length dstate seg
-              (lambda (offset operand inst)
-                (declare (ignore inst))
-                ;; We used to have movable objects pointing to other movable objects,
-                ;; and during defrag, *both* could move.  That is no longer the case,
-                ;; however asm code is allowed to point at a simple-fun entrypoint.
-                (let ((referent (cond (is-asm (+ operand (- 16) sb-vm:fun-pointer-lowtag))
-                                      (t 0))))
-                  (vector-push-extend (+ offset extra-offset) relocs)
-                  (vector-push-extend referent relocs)))
-               predicate))
+             (when (scan-relative-operands
+                    code (sap-int sap) length dstate seg
+                    (lambda (offset operand inst)
+                      (declare (ignore inst))
+                      ;; Only assembler routines can refer to a movable simple-fun.
+                      (let ((referent (cond (is-asm (+ operand (- 16) sb-vm:fun-pointer-lowtag))
+                                            (t 0))))
+                        (vector-push-extend (+ offset extra-offset) relocs)
+                        (vector-push-extend referent relocs)))
+                    predicate)
+               (return-from sb-vm::collect-immobile-code-relocs (values nil nil))))
            (finish-component (code start-relocs-index)
              (when (> (fill-pointer relocs) start-relocs-index)
                (vector-push-extend (get-lisp-obj-address code) code-components)
@@ -51,8 +50,7 @@
                          (- end start)
                          ;; extra offset = header words + start
                          (+ (ash (code-header-words code) word-shift) start)
-                         ;; calls from lisp into C code can be ignored, as
-                         ;; neither the asssembly routines nor C code will move.
+                         ;; Calls into C do not need relocation.
                          #'immobile-space-addr-p))
         (finish-component code relocs-index))
 
