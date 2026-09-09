@@ -1200,7 +1200,7 @@
     (tn
      (ecase (sb-name (sc-sb (tn-sc thing)))
        (stack
-        (emit-ea segment (ea (frame-byte-offset (tn-offset thing)) rbp-tn) reg))
+        (emit-ea segment (ea (frame-byte-offset (tn-offset thing)) rbp-tn) reg :disp-n disp-n))
        ((constant sb-vm::immediate-constant)
         (when (eq (sb-name (sc-sb (tn-sc thing))) 'sb-vm::immediate-constant)
           ;; Assert that THING is definitely present in boxed constants. If not

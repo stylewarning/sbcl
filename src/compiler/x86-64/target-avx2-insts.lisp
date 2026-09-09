@@ -101,6 +101,10 @@
       (print-mem-ref :ref value nil stream dstate)
       (print-half-ymmreg-rm value stream dstate)))
 
+(defun print-half-ymmreg (value stream dstate)
+  (print-half-ymmreg-rm (+ (reg-num value) (if (dstate-getprop dstate +evex-r-prime+) 16 0))
+                        stream dstate))
+
 (defun invert-4 (dstate value)
   (declare (ignore dstate))
   (logxor value #b1111))
@@ -112,6 +116,27 @@
 (defun print-vmx (value stream dstate)
   (print-mem-ref :ref value :qword stream dstate
                  :index-reg-printer #'print-xmmreg))
+
+(defun prefilter-vsib (dstate mod r/m)
+  (decode-mod-r/m dstate mod r/m 'fpr :vsib t))
+
+(defun print-evex-vsib (value stream dstate &optional half-width)
+  (print-mem-ref
+   :ref value nil stream dstate
+   :index-reg-printer
+   (lambda (index stream dstate)
+     ;; The VSIB prefilter already applied X and V'; R' belongs to the data register.
+     (write-string
+      (reg-name (get-fpr (cond (half-width
+                               (if (dstate-getprop dstate +evex-l1+) :ymm :xmm))
+                              ((dstate-getprop dstate +evex-l1+) :zmm)
+                              ((dstate-getprop dstate +vex-l+) :ymm)
+                              (t :xmm))
+                         index))
+      stream))))
+
+(defun print-half-evex-vsib (value stream dstate)
+  (print-evex-vsib value stream dstate t))
 
 (defun print-xmmreg/mem-with-width (value width sized-p stream dstate)
   (declare (type (member :byte :word :dword :qword) width)
