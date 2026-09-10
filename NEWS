@@ -9,6 +9,8 @@ changes in sbcl-2.6.11 relative to sbcl-2.6.10:
     different degrees depending on the compiler DEBUG optimization policy.
   * enhancement: support for reading the CPU's cycle counter is now
     implemented for ARM64.
+  * platform support: SB-SPROF supports CPU, wallclock, and allocation
+    profiling on Windows.
   * minor incompatible change: SB-EXT:READER-PACKAGE-DOES-NOT-EXIST has been
     removed.
   * minor incompatible change: SB-EXT:NAME-CONFLICT-FUNCTION has been

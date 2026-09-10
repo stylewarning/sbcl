@@ -212,6 +212,10 @@ Lcall:
 	LOAD_PIC_VAR(gc_card_mark, reg_NULL)
 	sub	NIL_CARDTABLE_DISP, reg_NULL
 	call	*CLOSURE_FUN_OFFSET(%rax)
+#ifdef LISP_FEATURE_WIN32
+	.globl	GNAME(call_into_lisp_return)
+GNAME(call_into_lisp_return):
+#endif
 
 #ifndef LISP_FEATURE_TLS_BASED_MV_RETURN
 	/* If the function returned multiple values, the carry flag will be set.

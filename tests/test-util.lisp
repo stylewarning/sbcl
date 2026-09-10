@@ -29,6 +29,7 @@
 
            ;; thread tools
            #:*n-cpus*
+           #+win32 #:process-handle-count
            #:make-kill-thread #:make-join-thread
            #:wait-for-threads
            #:process-all-interrupts
@@ -79,6 +80,14 @@
                                        (function sb-alien:long sb-alien:int))
                 sb-unix::sc-nprocessors-onln)
        #+win32 (sb-alien:extern-alien "os_number_of_processors" sb-alien:int)))
+
+#+win32
+(defun process-handle-count ()
+  (sb-alien:with-alien ((count (sb-alien:unsigned 32))
+                        (query (function sb-alien:int sb-alien:unsigned (* (sb-alien:unsigned 32)))
+                               :extern "GetProcessHandleCount"))
+    (assert (plusp (sb-alien:alien-funcall query most-positive-word (sb-alien:addr count))))
+    count))
 
 (defun setenv (name value)
   #-win32

@@ -471,6 +471,27 @@ init_new_thread(struct thread *th,
 #endif
 }
 
+static void destroy_thread_sync_objects(struct thread *th)
+{
+    struct extra_thread_data *data = thread_extra_data(th);
+    os_sem_destroy(&data->sprof_sem);
+#if HAVE_GC_STW_SIGNAL
+    os_sem_destroy(&data->state_sem);
+    os_sem_destroy(&data->state_not_running_sem);
+    os_sem_destroy(&data->state_not_stopped_sem);
+#endif
+#ifdef LISP_FEATURE_WIN32
+    for (int i = 0; i < NUM_PRIVATE_EVENTS; ++i)
+        CloseHandle(thread_private_events(th,i));
+#endif
+}
+
+void free_unstarted_thread(struct thread *th)
+{
+    destroy_thread_sync_objects(th);
+    free_thread_struct(th);
+}
+
 static void
 unregister_thread(struct thread *th,
                   init_thread_data __attribute__((unused)) *scribble)
@@ -517,22 +538,7 @@ unregister_thread(struct thread *th,
     gc_assert(lock_ret);
 
     arch_os_thread_cleanup(th);
-
-    __attribute__((unused)) struct extra_thread_data *semaphores = thread_extra_data(th);
-#ifdef LISP_FEATURE_UNIX
-    os_sem_destroy(&semaphores->sprof_sem);
-#endif
-#if HAVE_GC_STW_SIGNAL
-    os_sem_destroy(&semaphores->state_sem);
-    os_sem_destroy(&semaphores->state_not_running_sem);
-    os_sem_destroy(&semaphores->state_not_stopped_sem);
-#endif
-
-#if defined(LISP_FEATURE_WIN32)
-    int i;
-    for (i = 0; i<NUM_PRIVATE_EVENTS; ++i)
-        CloseHandle(thread_private_events(th,i));
-#endif
+    destroy_thread_sync_objects(th);
     /* Thread structs are reused and their guard pages are not
      * reestablished. */
     if (!th->state_word.control_stack_guard_page_protected)
