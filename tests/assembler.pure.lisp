@@ -622,3 +622,25 @@
     (try `(vminmaxph ,ymm31 ,ymm16 ,ymm17 0))
     (try `(vaddps ,xmm31 ,xmm16 ,xmm17))
     (try `(vminmaxss ,xmm31 ,xmm16 ,xmm17 0))))
+
+#+x86-64
+(test-util:with-test (:name :scan-relative-operands-undecodable)
+  (let* ((bytes (make-array 16 :element-type '(unsigned-byte 8)
+                            :initial-contents '(#xe8 0 0 0 0 #x90 #x90 #x90
+                                                #xe8 0 0 0 0 #x90 #x90 #x90)))
+         (code (sb-kernel:fun-code-header #'identity))
+         (dstate (sb-disassem:make-dstate nil))
+         (segment (sb-disassem::%make-segment :sap-maker (lambda () (sb-sys:int-sap 0)))))
+    (flet ((scan ()
+             (let (offsets)
+               (sb-sys:with-pinned-objects (bytes)
+                 (list (sb-x86-64-asm::scan-relative-operands
+                        code (sb-sys:sap-int (sb-sys:vector-sap bytes)) (length bytes)
+                        dstate segment (lambda (offset operand inst)
+                                         (declare (ignore operand inst))
+                                         (push offset offsets)))
+                       (nreverse offsets))))))
+      (assert (equal (scan) '(nil (1 9))))
+      ;; The second CALL must not be reported after losing the boundary.
+      (setf (aref bytes 5) #x62)
+      (assert (equal (scan) '(5 (1)))))))

@@ -727,6 +727,8 @@ sufficiently motivated to do lengthy fixes."
             (sap-int (alien-value-sap array)))))
 
   (multiple-value-bind (index relocs) (collect-immobile-code-relocs)
+    (setf (extern-alien "immobile_space_defrag_p" int) (if index 1 0))
+    (unless index (return-from choose-code-component-order))
     (let* ((n (length index))
            (array (make-alien unsigned n)))
       (dotimes (i n) (setf (deref array i) (aref index i)))
