@@ -263,6 +263,93 @@
              (assert (plusp (sb-sprof::call-graph-nsamples (sprof-result)))))
         (sb-sprof:reset))))
 
+  (with-test (:name :windows-sprof-sampling-excluded-threads)
+    ;; In every mode, enabling sampling includes a thread which :THREADS
+    ;; excluded. A thread created later remains excluded.
+    (dolist (mode '(:cpu :time :alloc))
+      (let* ((ready (sb-thread:make-semaphore))
+             (go (sb-thread:make-semaphore))
+             (burn (lambda () (if (eq mode ':alloc) (sprof-allocate) (sprof-busy .3))))
+             (enabled (sb-thread:make-thread
+                       (lambda ()
+                         (sb-thread:signal-semaphore ready)
+                         (sb-thread:wait-on-semaphore go)
+                         (sb-sprof:with-sampling () (funcall burn)))))
+             (threads (list enabled (sb-thread:make-thread
+                                     (lambda ()
+                                       (sb-thread:signal-semaphore ready)
+                                       (sb-thread:wait-on-semaphore go)
+                                       (funcall burn))))))
+        (unwind-protect
+             (progn
+               (sb-thread:wait-on-semaphore ready :n 2)
+               (sb-sprof:start-profiling :mode mode :sample-interval .002 :threads nil)
+               (push (sb-thread:make-thread (lambda ()
+                                              (sb-thread:wait-on-semaphore go)
+                                              (funcall burn)))
+                     threads)
+               (sb-thread:signal-semaphore go 3)
+               (mapc #'sb-thread:join-thread threads)
+               (sb-sprof:stop-profiling)
+               (assert (equal (mapcar #'car (sb-sprof::call-graph-sampled-threads (sprof-result)))
+                              (list enabled))))
+          (sb-thread:signal-semaphore go 3)
+          (dolist (thread threads) (sb-thread:join-thread thread :default nil))
+          (sb-sprof:reset)))))
+
+  (with-test (:name :windows-sprof-sampling-before-thread-entry)
+    (let ((ready (sb-thread:make-semaphore)) (go (sb-thread:make-semaphore))
+          (thread nil))
+      (sb-int:encapsulate 'sb-thread::run 'delay-entry
+        (lambda (run)
+          (when (equal (sb-thread:thread-name sb-thread:*current-thread*) "delayed sprof worker")
+            (sb-thread:signal-semaphore ready)
+            (sb-thread:wait-on-semaphore go))
+          (funcall run)))
+      (unwind-protect
+           (progn
+             (sb-sprof:start-profiling :mode ':alloc)
+             (setf thread (sb-thread:make-thread (lambda () sb-thread::*sprof-enable*)
+                                                 :name "delayed sprof worker"))
+             (assert (sb-thread:wait-on-semaphore ready :timeout 10))
+             (sb-sprof:stop-sampling thread)
+             (sb-thread:signal-semaphore go)
+             (assert (zerop (sb-thread:join-thread thread))))
+        (sb-thread:signal-semaphore go)
+        (when thread (sb-thread:join-thread thread :default nil))
+        (sb-int:unencapsulate 'sb-thread::run 'delay-entry)
+        (sb-sprof:reset))))
+
+  (with-test (:name :windows-sprof-selected-thread-visits)
+    ;; A thread is visited once per scan, even if selected twice and enabled
+    ;; again. An unchanged selection is reused, and a thread which enabled
+    ;; itself and exited is forgotten.
+    (let ((scans 0) (visits 0) (self sb-thread:*current-thread*))
+      (sb-int:encapsulate 'sb-sprof::win32-sprof-wait 'count
+                          (lambda (wait state)
+                            (let ((tick (funcall wait state)))
+                              (when (eql tick 1) (incf scans))
+                              tick)))
+      (sb-int:encapsulate 'sb-sprof::windows-sample-thread 'count
+                          (lambda (sample state thread)
+                            (when (eq thread self) (incf visits))
+                            (funcall sample state thread)))
+      (unwind-protect
+           (progn
+             (sb-sprof:start-profiling :mode ':time :sample-interval .002 :threads (list self self))
+             (sb-sprof:start-sampling)
+             (let ((selected (car sb-sprof::*sampling-selection*)))
+               (sprof-busy .1)
+               (assert (eq selected (car sb-sprof::*sampling-selection*))))
+             (sb-thread:join-thread (sb-thread:make-thread #'sb-sprof:start-sampling))
+             (sprof-busy .1)
+             (assert (equal (car sb-sprof::*sampling-selection*) (list self)))
+             (sb-sprof:stop-profiling)
+             (assert (<= 1 visits scans)))
+        (sb-int:unencapsulate 'sb-sprof::win32-sprof-wait 'count)
+        (sb-int:unencapsulate 'sb-sprof::windows-sample-thread 'count)
+        (sb-sprof:reset))))
+
   (with-test (:name :windows-sprof-new-and-exited-threads)
     (dolist (mode '(:cpu :time :alloc))
       (sb-sprof:reset)
@@ -419,6 +506,13 @@
                   (sb-sprof:report :type ':flat :show-progress t))
         (sb-sprof:reset))))
 
+  (with-test (:name :windows-sprof-report-without-samples)
+    (sb-sprof:reset)
+    (let ((output (with-output-to-string (*standard-output*)
+                    (assert (null (sb-sprof:report :show-progress t))))))
+      (assert (search "No samples" output))
+      (assert (not (search "Computing call graph" output)))))
+
   (with-test (:name :windows-sprof-handles-and-priority)
     (sb-ext:gc :full t)
     (let ((handles (test-util:process-handle-count))
@@ -435,20 +529,165 @@
       (assert (<= (test-util:process-handle-count) (+ handles 6)))))
 
   (with-test (:name :windows-sprof-startup-failure)
-    (let ((create (symbol-function 'sb-sprof::win32-sprof-create)))
+    (let ((create (symbol-function 'sb-sprof::win32-sprof-create))
+          (signaled nil))
       (unwind-protect
            (progn
              (setf (symbol-function 'sb-sprof::win32-sprof-create)
                    (lambda (interval cpu)
                      (declare (ignore interval cpu))
                      (sb-sys:int-sap 0)))
-             (assert (handler-case (progn (sb-sprof:start-profiling :mode :cpu) nil)
+             (assert (handler-case
+                         (handler-bind ((error (lambda (c)
+                                                 (declare (ignore c))
+                                                 (push (list (sb-thread:holding-mutex-p
+                                                              sb-sprof::*profiler-lock*)
+                                                             sb-sys:*interrupts-enabled*)
+                                                       signaled))))
+                           (sb-sprof:start-profiling :mode :cpu)
+                           nil)
                        (error () t)))
+             ;; Only after rolling back and releasing the lock
+             (assert (equal signaled '((nil t))))
              (assert (null sb-sprof::*profiling*))
              (assert (null sb-sprof::*windows-profiler*))
              (assert (null sb-sprof::*samples*))
              (assert (zerop (sb-alien:extern-alien "sb_sprof_enabled" sb-alien:int))))
         (setf (symbol-function 'sb-sprof::win32-sprof-create) create)
+        (sb-sprof:reset))))
+
+  (with-test (:name :windows-sprof-aborted-sampler)
+    ;; Whichever operation stops a run after its sampler thread was terminated
+    ;; frees the sampler and warns why, after releasing the control lock.
+    (sb-ext:gc :full t)
+    (let ((handles (test-util:process-handle-count)))
+      (dolist (mode '(:cpu :time))
+        (dolist (stop (list #'sb-sprof:stop-profiling #'sb-sprof:reset
+                            (lambda () (sb-sprof:report :type nil))
+                            (lambda () (sb-sprof:start-profiling :mode ':alloc :threads nil))))
+          (sb-sprof:start-profiling :mode mode :threads (list sb-thread:*current-thread*))
+          (let ((timer (sb-sprof::windows-profiler-thread sb-sprof::*windows-profiler*))
+                (warned '()))
+            (sb-thread:terminate-thread timer)
+            (sb-thread:join-thread timer :default nil)
+            (handler-bind ((warning
+                             (lambda (warning)
+                               (when (and (typep warning 'simple-warning)
+                                          (find-if (lambda (x) (typep x 'sb-thread:join-thread-error))
+                                                   (simple-condition-format-arguments warning)))
+                                 (push (list (sb-thread:holding-mutex-p sb-sprof::*profiler-lock*)
+                                             sb-sys:*interrupts-enabled*)
+                                       warned))
+                               (muffle-warning warning))))
+              (funcall stop))
+            (assert (equal warned '((nil t))))
+            (assert (null sb-sprof::*windows-profiler*))
+            (let ((samples sb-sprof::*samples*))
+              (when (and samples (eq mode (sb-sprof::samples-mode samples)))
+                (assert (typep (getf (sb-sprof::samples-diagnostics samples) ':failure)
+                               'sb-thread:join-thread-error))))
+            (sb-sprof:reset)
+            (assert (null sb-sprof::*profiling*)))))
+      (sb-ext:gc :full t)
+      (assert (<= (test-util:process-handle-count) (+ handles 6)))))
+
+  (with-test (:name :windows-sprof-interrupted-stop)
+    ;; Unwinding while waiting for the sampler keeps its state for a later stop.
+    (sb-int:encapsulate 'sb-sprof::win32-sprof-wait 'linger
+                        (lambda (wait state)
+                          (let ((tick (funcall wait state)))
+                            (when (eql tick 0) (sleep .5))
+                            tick)))
+    (unwind-protect
+         (progn
+           (sb-sprof:start-profiling :mode ':time :sample-interval .002
+                                     :threads (list sb-thread:*current-thread*))
+           (let ((profiler sb-sprof::*windows-profiler*))
+             (assert (typep (handler-case (sb-sys:with-deadline (:seconds .05)
+                                            (sb-sprof:stop-profiling))
+                              (sb-sys:deadline-timeout (condition) condition))
+                            'sb-sys:deadline-timeout))
+             (assert (eq profiler sb-sprof::*windows-profiler*))
+             (assert (eq ':time sb-sprof::*profiling*)))
+           (sb-sprof:stop-profiling)
+           (assert (null sb-sprof::*windows-profiler*))
+           (sprof-result))
+      (sb-int:unencapsulate 'sb-sprof::win32-sprof-wait 'linger)
+      (sb-sprof:reset)))
+
+  (with-test (:name :windows-sprof-cancelled-conversion)
+    ;; Unwinding out of the conversion keeps the raw data of the run which owns
+    ;; it, but never passes it to a run which an interrupt started meanwhile.
+    (dolist (action '(:retry :reset :replace))
+      (sb-sprof:start-profiling :mode ':alloc :threads (list sb-thread:*current-thread*))
+      (sprof-allocate)
+      (sb-sprof:stop-profiling)
+      (let ((count sb-sprof::trace-count) (calls 0))
+        (sb-int:encapsulate 'sb-sprof::extract-traces 'cancel
+                            (lambda (extract &rest args)
+                              (when (= (incf calls) 1)
+                                (ecase action
+                                  (:retry)
+                                  (:reset (sb-sprof:reset))
+                                  (:replace (sb-sprof:start-profiling :mode ':alloc :threads nil)
+                                            (sb-sprof:stop-profiling)))
+                                (throw 'cancel nil))
+                              (apply extract args)))
+        (unwind-protect
+             (progn
+               (assert (plusp count))
+               (catch 'cancel (sb-sprof:report :type nil))
+               (assert (= calls 1))
+               (ecase action
+                 (:retry
+                  (assert (sb-sprof::samples-raw-buffers sb-sprof::*samples*))
+                  (assert (= count (sb-sprof::call-graph-nsamples (sprof-result))))
+                  (assert (null (sb-sprof::samples-raw-buffers sb-sprof::*samples*))))
+                 (:reset (assert (null (sb-sprof:report :type nil))))
+                 (:replace
+                  ;; The replacement still needs code kept alive for its raw data.
+                  (assert (= 1 (sb-alien:extern-alien "sb_sprof_enabled" sb-alien:int)))
+                  (assert (zerop (sb-sprof::call-graph-nsamples (sprof-result))))))
+               (assert (null sb-thread::*sprof-data*)))
+          (sb-int:unencapsulate 'sb-sprof::extract-traces 'cancel)
+          (sb-sprof:reset)))))
+
+  (with-test (:name :windows-sprof-reentrant-report)
+    ;; A run which an interrupt starts after REPORT stopped profiling is
+    ;; stopped and reported as well. Reporting samples whose conversion is
+    ;; in progress signals an error, and leaves that conversion intact.
+    (let ((restarted nil))
+      (sb-int:encapsulate 'sb-sprof::%stop-profiling 'restart
+                          (lambda (stop)
+                            (prog1 (funcall stop)
+                              (unless restarted
+                                (setf restarted t)
+                                (sb-sprof:start-profiling :mode ':alloc :threads nil)))))
+      (unwind-protect
+           (progn
+             (sb-sprof:start-profiling :mode ':alloc :threads (list sb-thread:*current-thread*))
+             (sprof-allocate)
+             (assert (zerop (sb-sprof::call-graph-nsamples (sprof-result))))
+             (assert restarted))
+        (sb-int:unencapsulate 'sb-sprof::%stop-profiling 'restart)
+        (sb-sprof:reset)))
+    (let ((nested nil))
+      (sb-int:encapsulate 'sb-sprof::convert-raw-data 'nest
+                          (lambda (convert buffers)
+                            (unless nested
+                              (setf nested (handler-case (sb-sprof:report :type nil)
+                                             (error (condition) condition)))
+                              (assert-error (sb-sprof::prepare-profiler-for-save))
+                              (assert (= 1 (sb-alien:extern-alien "sb_sprof_enabled" sb-alien:int))))
+                            (funcall convert buffers)))
+      (unwind-protect
+           (progn
+             (sb-sprof:start-profiling :mode ':alloc :threads (list sb-thread:*current-thread*))
+             (sprof-allocate)
+             (sb-sprof:stop-profiling)
+             (assert (plusp (sb-sprof::call-graph-nsamples (sprof-result))))
+             (assert (typep nested 'error)))
+        (sb-int:unencapsulate 'sb-sprof::convert-raw-data 'nest)
         (sb-sprof:reset))))
 
   ;; Reuse the foreign-thread fixture to exercise attachment, sampling, and

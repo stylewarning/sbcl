@@ -43,15 +43,26 @@
 ;;;; and the published stack state when a foreign call is active.
 ;;;;
 ;;;; A recursive control mutex serializes start, stop, reset, and graph
-;;;; construction. Reports are printed after releasing it.
+;;;; construction. Control operations release their lock before signaling a
+;;;; start failure, warning about an aborted worker, or printing a report.
+;;;; Interrupts are disabled only for state transitions, and while raw buffers
+;;;; change hands: converted buffers are freed only once their traces are
+;;;; stored, and an interrupted conversion leaves them with the run.
 ;;;; The worker never acquires that mutex and only tries target TLS locks,
-;;;; so shutdown can join it while holding the control mutex. Shutdown also
-;;;; closes allocation admission and drains stores before freezing counts.
-;;;; A late allocation unwind cannot publish into another profiling run.
+;;;; so shutdown can join it while holding the control mutex. The join can
+;;;; be interrupted, but native state is freed only after the worker has
+;;;; exited, even when aborted, and a later stop completes the shutdown.
+;;;; Shutdown also closes allocation admission and drains stores before
+;;;; freezing counts. A late allocation unwind cannot publish into another
+;;;; profiling run.
 ;;;; Allocation reports count failed unwinds and stores, not intentional skips.
 ;;;; Exiting threads publish detached buffers under their TLS lock. The save
 ;;;; hook stops profiling and releases native state and buffers; a restored
 ;;;; core starts with the profiler idle.
+;;;;
+;;;; Given an explicit :THREADS list, the worker also visits threads that
+;;;; START-SAMPLING enables later, as allocation sampling would sample them.
+;;;; New threads are still excluded by default, and exited ones are dropped.
 ;;;;
 ;;;; Accounting and capture are separate observations. Short CPU bursts and
 ;;;; scheduling transitions can bias attribution, and CPU contention can
@@ -102,15 +113,22 @@
                 ((= captured -2)
                  (error "SPROF could not query Windows CPU accounting or scheduler state"))))))))
 
-(defun windows-profiler-loop (profiler threads)
+;;; The threads to visit. The list is reused while none of them has exited.
+(defun windows-selected-threads (selection)
+  (loop (let* ((old (car selection))
+               (live (live-threads old)))
+          (when (or (eq live old) (eq old (cas (car selection) old live)))
+            (return live)))))
+
+(defun windows-profiler-loop (profiler selection)
   (handler-case
       (loop with state = (windows-profiler-state profiler)
             for tick = (win32-sprof-wait state)
             until (or (zerop tick) (>= trace-count trace-limit))
             do (when (minusp tick) (error "SPROF timer wait failed"))
-               (let ((targets (if (eq threads :all)
+               (let ((targets (if (eq selection :all)
                                   (sb-thread:list-all-threads)
-                                  threads)))
+                                  (windows-selected-threads selection))))
                  ;; Alternate traversal direction to spread scan latency.
                  (when (oddp (get-internal-real-time))
                    (setf targets (reverse targets)))
@@ -118,42 +136,59 @@
                    (when (>= trace-count trace-limit) (return))
                    (unless (eq thread sb-thread:*current-thread*)
                      (windows-sample-thread state thread)))))
-    (error (condition)
+    ;; Never wait in the debugger: stopping the profiler reports this.
+    (serious-condition (condition)
       (setf (windows-profiler-failure profiler) condition))))
 
-(defun windows-start-profiler (mode interval threads)
+(defun windows-start-profiler (mode interval)
   (let* ((ticks (ceiling (* interval 10000000)))
          (state (progn
                   (unless (< 0 ticks (ash 1 63))
                     (error "Profiling interval is outside the Windows timer range"))
-                  (win32-sprof-create ticks (if (eq mode :cpu) 1 0)))))
+                  (win32-sprof-create ticks (if (eq mode :cpu) 1 0))))
+         (selection (or *sampling-selection* ':all)))
     (when (zerop (sap-int state)) (error "Could not create Windows profiler"))
-    (let ((profiler (make-windows-profiler :state state))
-          (started nil))
+    (let ((started nil))
       (unwind-protect
-           (progn
+           (let ((profiler (make-windows-profiler :state state)))
              (setf (windows-profiler-thread profiler)
                    (sb-thread:make-thread
-                    (lambda () (windows-profiler-loop profiler threads))
+                    (lambda () (windows-profiler-loop profiler selection))
                     :name "SPROF timer"))
              (setf *windows-profiler* profiler started t))
         (unless started (win32-sprof-destroy state))))))
 
+;;; Stop and join the worker, then free its native state. Return its failure,
+;;; if this call freed the state, for the caller to report.
 (defun windows-stop-profiler ()
-  (let ((profiler *windows-profiler*))
-    (when profiler
-      (let ((state (windows-profiler-state profiler)))
-        (sb-sys:without-interrupts
+  (sb-sys:without-interrupts
+    (let ((profiler *windows-profiler*))
+      (when profiler
+        (let ((state (windows-profiler-state profiler))
+              (thread (windows-profiler-thread profiler)))
           (win32-sprof-stop state)
-          ;; The worker does not acquire *PROFILER-LOCK* and only tries TLS locks.
-          (sb-thread:join-thread (windows-profiler-thread profiler))
-          (setf (samples-diagnostics *samples*)
-                (loop for name in '(:attempts :capture-failures :stack-snapshot-limits
-                                   :missed-ticks :store-failures :idle-observations
-                                   :missed-cpu-samples :unwind-failures)
-                      for index from 0
-                      append (list name (win32-sprof-counter state index))))
-          (win32-sprof-destroy state)
-          (setf *windows-profiler* nil))
-        (when (windows-profiler-failure profiler)
-          (warn "Windows profiler stopped: ~A" (windows-profiler-failure profiler)))))))
+          ;; The worker does not acquire *PROFILER-LOCK* and only tries TLS
+          ;; locks. Even an aborted worker is joined only once it can no
+          ;; longer use STATE. If the wait is interrupted and unwinds, STATE
+          ;; is kept for a later stop.
+          (let ((problem (nth-value 1 (sb-sys:with-local-interrupts
+                                        (sb-thread:join-thread thread :default nil)))))
+            (when (and problem (neq problem ':abort))
+              (error 'sb-thread:join-thread-error :thread thread :problem problem))
+            ;; Unless an interrupt during the join completed the stop
+            (when (eq *windows-profiler* profiler)
+              (unwind-protect
+                   (let ((failure (or (windows-profiler-failure profiler)
+                                      (when problem
+                                        (make-condition 'sb-thread:join-thread-error
+                                                        :thread thread :problem problem)))))
+                     (setf (samples-diagnostics *samples*)
+                           (nconc (loop for name in '(:attempts :capture-failures :stack-snapshot-limits
+                                                      :missed-ticks :store-failures :idle-observations
+                                                      :missed-cpu-samples :unwind-failures)
+                                        for index from 0
+                                        append (list name (win32-sprof-counter state index)))
+                                  (when failure (list ':failure failure))))
+                     failure)
+                (win32-sprof-destroy state)
+                (setf *windows-profiler* nil)))))))))

@@ -427,15 +427,23 @@
 ;;; in the FLAT-NODES slot, and a dag in VERTICES, with call cycles
 ;;; reduced to CYCLE structures.
 (defun make-call-graph (max-depth)
-  (show-progress "~&Computing call graph")
-  (with-profiler-lock
-    (let ((samples *samples*))
-      (when samples
-        (stop-profiling)
-        (when (zerop (length (samples-vector samples)))
-          (setf (values (samples-vector samples)
-                        (samples-unique-trace-count samples)
-                        (samples-sampled-threads samples))
-                (convert-raw-data)))
-        (with-code-pages-pinned (:dynamic)
-          (make-call-graph-1 samples max-depth))))))
+  (when *samples*
+    (show-progress "~&Computing call graph"))
+  (let ((failure nil)
+        (busy nil))
+    (multiple-value-prog1
+        (with-profiler-lock
+          (loop
+            (let ((stop-failure (%stop-profiling)))
+              (when stop-failure (setf failure stop-failure)))
+            (let ((samples (store-raw-data)))
+              (case samples
+                ;; An interrupt started another run, which is stopped as well.
+                (:running)
+                (:busy (setf busy t) (return nil))
+                ((nil) (return nil))
+                (t (return (with-code-pages-pinned (:dynamic)
+                             (make-call-graph-1 samples max-depth))))))))
+      (warn-sampler-failure failure)
+      (when busy
+        (error "SB-SPROF is already converting these samples for another report.")))))

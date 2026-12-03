@@ -5,11 +5,15 @@
 
 (in-package #:sb-sprof)
 
-#+win32 (defvar *profiler-lock* (sb-thread:make-mutex :name "SPROF control"))
+#+sb-thread (defvar *profiler-lock* (sb-thread:make-mutex :name "SPROF control"))
+;;; Serialize control operations, not the sampling hot paths.
 (defmacro with-profiler-lock (&body body)
-  #+win32 `(sb-thread:with-recursive-lock (*profiler-lock*)
-             (sb-sys:without-interrupts ,@body))
-  #-win32 `(progn ,@body))
+  #+sb-thread `(sb-thread:with-recursive-lock (*profiler-lock*) ,@body)
+  #-sb-thread `(progn ,@body))
+
+(defun warn-sampler-failure (failure)
+  (when failure
+    (warn "Windows profiler stopped: ~A" failure)))
 
 (deftype sampling-mode ()
   '(member :cpu :alloc :time))
@@ -31,6 +35,9 @@
   (unique-trace-count nil)
   (sampled-threads nil                  :type list)
   (diagnostics nil                     :type list)
+  ;; (SAP . THREAD) buffers detached by an interrupted conversion, kept
+  ;; for the next one. They are freed if this run is reset or replaced.
+  (raw-buffers nil                     :type list)
   ;; Metadata
   (mode            nil                  :type sampling-mode              :read-only t)
   (sample-interval (sb-int:missing-arg) :type (real (0))                 :read-only t))
@@ -141,15 +148,41 @@ EXPERIMENTAL: Interface subject to change."
     (declare (ignore context state))
     0)
   (define-alien-routine "win32_sprof_set_sampling" void (thread unsigned) (enable int))
+  ;; While :CPU or :TIME profiling an explicit :THREADS list, a cons whose
+  ;; CAR lists the threads for the timer to visit: those selected, plus those
+  ;; enabled by START-SAMPLING since, less those disabled by STOP-SAMPLING.
+  ;; A thread's flag and membership change together under its TLS lock, and
+  ;; the list is never modified, only replaced by CAS. Exited threads are
+  ;; dropped from it when it is replaced, and by the timer.
+  (defglobal *sampling-selection* nil)
+  (defun live-threads (threads)
+    (if (every #'sb-thread:thread-alive-p threads)
+        threads
+        (remove-if-not #'sb-thread:thread-alive-p threads)))
+  (defun select-for-sampling (thread enable)
+    (let ((selection *sampling-selection*))
+      (when selection
+        (loop
+          (let* ((old (car selection))
+                 (live (live-threads old))
+                 (new (cond ((memq thread live) (if enable live (remove thread live)))
+                            (enable (cons thread live))
+                            (t live))))
+            (when (or (eq new old) (eq old (cas (car selection) old new)))
+              (return)))))))
   (defun start-sampling (&optional (thread sb-thread:*current-thread*))
     "Enable statistical sampling in THREAD."
     (sb-thread::with-tls-lock (thread c-thread)
-      (unless (zerop c-thread) (win32-sprof-set-sampling c-thread 1)))
+      (unless (zerop c-thread)
+        (win32-sprof-set-sampling c-thread 1)
+        (select-for-sampling thread t)))
     nil)
   (defun stop-sampling (&optional (thread sb-thread:*current-thread*))
     "Disable statistical sampling in THREAD."
     (sb-thread::with-tls-lock (thread c-thread)
-      (unless (zerop c-thread) (win32-sprof-set-sampling c-thread 0)))
+      (unless (zerop c-thread)
+        (win32-sprof-set-sampling c-thread 0)
+        (select-for-sampling thread nil)))
     nil))
 
 ;;; If a thread wants sampling but had previously blocked SIGPROF,
@@ -325,75 +358,52 @@ EXPERIMENTAL: Interface subject to change."
           (incf element-offset element-size)))
         (incf trace-ptr (+ 2 len))))))
 
-;;; Call FUNCTION with each thread's sampled data, and deallocate the data.
-(defun call-with-each-profile-buffer (function)
-  (with-alien ((acquire-data (function system-area-pointer unsigned) :extern "acquire_sprof_data"))
-    (flet ((process (sap thread)
-             (multiple-value-bind (buckets free-ptr capacity) (sprof-data-header sap)
-               (let ((buckets-used 0))
-                 (dotimes (bucket-index n-buckets)
-                   ;; bucket values are uint32_t
-                   (when (plusp (sap-ref-32 buckets (ash bucket-index 2))) (incf buckets-used)))
-                 (funcall function sap thread
-                          (list (* free-ptr element-size)
-                                (* capacity element-size)
-                                buckets-used)))
-               (sb-sys:deallocate-system-memory buckets (* n-buckets 4))
-               (sb-sys:deallocate-system-memory sap (* capacity element-size)))))
-      (let ((all-threads sb-thread::*all-threads*)
-            (processed-threads))
-        ;; Scan exited threads. Careful not to lose elements if a thread receives a
-        ;; profiling signal after the timer gets stopped, exits, and pushes data into
-        ;; the list. i.e. concurrent access to sb-thread::*sprof-data* is possible.
-        #+sb-thread
-        (loop
-          (let ((data (atomic-pop sb-thread::*sprof-data*)))
-            (unless data (return))
-            (destructuring-bind (sap . thread) data
-              ;; Avoid double-free of the foreign memory, in case two threads try to
-              ;; reset the profiler at the same time (which constitutes user error)
-              (when (and sap (eq (cas (car data) sap nil) sap))
-                (process sap thread)
-                (push thread processed-threads)))))
-        ;; Scan running threads
-        (sb-thread::avltree-filter
-         (lambda (node &aux (thread (sb-thread::avlnode-data node)))
-           (unless (memq thread processed-threads)
-             ;; Ensure that the thread can't exit (which ensures that it can't free the sprof_sem
-             ;; that might be needed by the C routine, depending on things), and also ensure
-             ;; mutual exclusivity with other callers of this.
-             (let ((sap (sb-thread::with-tls-lock (thread c-thread)
-                          (unless (zerop c-thread)
-                            (alien-funcall acquire-data c-thread)))))
-               (when (and sap (/= (sap-int sap) 0))
-                 (process sap thread))))
-           nil)
-         all-threads)
-        ;; A thread can exit between the first scan and the live-thread scan.
-        ;; Windows publishes its buffer while holding THREAD-STORAGE-LOCK.
-        #+win32
-        (loop for data = (atomic-pop sb-thread::*sprof-data*)
-              while data
-              do (destructuring-bind (sap . thread) data
-                   (when (and sap (eq (cas (car data) sap nil) sap))
-                     (process sap thread))))))))
+(defun profile-buffer-usage (sap)
+  (multiple-value-bind (buckets free-ptr capacity) (sprof-data-header sap)
+    (let ((buckets-used 0))
+      (dotimes (bucket-index n-buckets)
+        ;; bucket values are uint32_t
+        (when (plusp (sap-ref-32 buckets (ash bucket-index 2))) (incf buckets-used)))
+      (list (* free-ptr element-size) (* capacity element-size) buckets-used))))
 
-(defun convert-raw-data ()
+(defun free-profile-buffer (buffer)
+  (let ((sap (car buffer)))
+    (multiple-value-bind (buckets free-ptr capacity) (sprof-data-header sap)
+      (declare (ignore free-ptr))
+      (sb-sys:deallocate-system-memory buckets (* n-buckets 4))
+      (sb-sys:deallocate-system-memory sap (* capacity element-size)))))
+
+;;; Detach each thread's sampled data, and the data which exited threads
+;;; published, and call FUNCTION with its (SAP . THREAD) pair.
+;;; Call this with interrupts disabled: FUNCTION takes ownership of a buffer.
+(defun map-profile-buffers (function)
+  (with-alien ((acquire-data (function system-area-pointer unsigned) :extern "acquire_sprof_data"))
+    (sb-thread::avltree-filter
+     (lambda (node &aux (thread (sb-thread::avlnode-data node)))
+       (let ((sap (sb-thread::with-tls-lock (thread c-thread)
+                    (unless (zerop c-thread) (alien-funcall acquire-data c-thread)))))
+         (when (and sap (not (zerop (sap-int sap))))
+           (funcall function (cons sap thread))))
+       nil)
+     sb-thread::*all-threads*))
+  ;; Drain last: a thread can exit while the live threads are being visited.
+  #+sb-thread
+  (loop for buffer = (atomic-pop sb-thread::*sprof-data*)
+        while buffer do (funcall function buffer)))
+
+(defun discard-profile-buffers ()
+  (without-interrupts (map-profile-buffers #'free-profile-buffer)))
+
+(defun convert-raw-data (buffers)
   (let ((ht (build-serialno-to-code-map))
         (threads)
         ;; traces are not de-deduplicated across threads,
         ;; so this number is only approximate.
         (n-unique-traces 0)
         (aggregate-data))
-    ;; Mask SIGPROF in this thread in case of pending signal
-    ;; and funky scheduling by the OS.
-    (let ((saved-sigprof-mask (sb-toggle-sigprof (int-sap 0) 1)))
-      (call-with-each-profile-buffer
-       (lambda (sap thread memusage)
-         (push (cons thread memusage) threads)
-         (push (cons (extract-traces sap ht) thread) aggregate-data)))
-      (setf (extern-alien "sb_sprof_enabled" int) 0)
-      (sb-toggle-sigprof (int-sap 0) saved-sigprof-mask))
+    (loop for (sap . thread) in buffers
+          do (push (cons thread (profile-buffer-usage sap)) threads)
+             (push (cons (extract-traces sap ht) thread) aggregate-data))
     ;; Precompute the length of the new SAMPLES-VECTOR
     (let ((vector
            (make-array
@@ -419,6 +429,63 @@ EXPERIMENTAL: Interface subject to change."
                      (setq index end)))))
       (aver (= index (length vector)))
       (values vector n-unique-traces threads))))
+
+;;; Stack of conversions under the recursive profiler lock.
+(defglobal *conversions* '())
+
+;;; Code must be kept alive while raw traces can exist: while profiling, while
+;;; any conversion is in progress, and until the current run's are stored.
+(defun maybe-release-code-liveness ()
+  (let ((samples *samples*))
+    (unless (or *profiling* *conversions*
+                (and samples (null (samples-unique-trace-count samples))))
+      (setf (extern-alien "sb_sprof_enabled" int) 0))))
+
+;;; Store the traces of the stopped run in its SAMPLES, unless they are stored
+;;; already. Return the SAMPLES, or NIL if there are none, :RUNNING if profiling
+;;; (an interrupt may have started another run), or :BUSY if a conversion of
+;;; these samples is in progress (perhaps interrupted in this thread).
+;;; Admission and the claim of the raw data are atomic. Buffers are freed only
+;;; once their traces are stored. If conversion is interrupted or fails, the
+;;; run keeps the buffers for another attempt; an interrupt may meanwhile have
+;;; reset the profiler or begun another run, which must not receive them.
+(defun store-raw-data ()
+  (let ((samples nil)
+        (buffers '())
+        (stored nil))
+    (without-interrupts
+      (setf samples *samples*)
+      (when *profiling* (return-from store-raw-data ':running))
+      (when (or (null samples) (samples-unique-trace-count samples))
+        (return-from store-raw-data samples))
+      (when (memq samples *conversions*) (return-from store-raw-data ':busy))
+      (push samples *conversions*)
+      (unwind-protect
+           (progn
+             (setf buffers (shiftf (samples-raw-buffers samples) nil))
+             ;; Mask SIGPROF in this thread in case of pending signal
+             ;; and funky scheduling by the OS.
+             (let ((saved-sigprof-mask (sb-toggle-sigprof (int-sap 0) 1)))
+               (unwind-protect
+                    (map-profile-buffers (lambda (buffer) (push buffer buffers)))
+                 (sb-toggle-sigprof (int-sap 0) saved-sigprof-mask)))
+             (multiple-value-bind (vector n-unique-traces threads)
+                 (with-local-interrupts (convert-raw-data buffers))
+               (setf (samples-vector samples) vector
+                     (samples-sampled-threads samples) threads
+                     (samples-unique-trace-count samples) n-unique-traces
+                     stored t)))
+        (pop *conversions*)
+        (if (or stored (not (and (eq *samples* samples) (not *profiling*))))
+            (mapc #'free-profile-buffer buffers)
+            (setf (samples-raw-buffers samples) buffers))
+        (maybe-release-code-liveness)))
+    samples))
+
+;;; Call with interrupts disabled before SAMPLES is reset or replaced.
+(defun free-raw-buffers (samples)
+  (when samples
+    (mapc #'free-profile-buffer (shiftf (samples-raw-buffers samples) nil))))
 
 #+nil
 (defun dump-hash-buckets (sap-or-thread)

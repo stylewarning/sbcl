@@ -56,7 +56,7 @@
     (when (call-graph-diagnostics call-graph)
       (format t "~%Windows sampling diagnostics:")
       (loop for (name value) on (call-graph-diagnostics call-graph) by #'cddr
-            do (format t "~%   ~(~A~): ~D" name value)))
+            do (format t "~%   ~(~A~): ~A" name value)))
     (format t "~%Graph cycles:        ~d~%~
                Sampled threads:~%" ncycles)
     (loop for (thread bytes-used bytes-reserved buckets-used)

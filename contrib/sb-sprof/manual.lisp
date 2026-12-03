@@ -33,6 +33,12 @@
   Profiling is stopped and raw buffers are released before saving a core,
   and can be started again after the core is loaded.
 
+  On Windows, SB-SPROF:START-SAMPLING and SB-SPROF:WITH-SAMPLING include a
+  thread which :THREADS excluded, in every mode. With an explicit list,
+  threads created later start with sampling disabled. If the sampler fails or is
+  terminated, sampling stops; the next call which stops profiling releases
+  the sampler, warns why, and records it in the report diagnostics.
+
   Additionally `SB-SPROF` includes a limited deterministic profiler
   which can be used for reporting the amounts of calls to some functions
   during
