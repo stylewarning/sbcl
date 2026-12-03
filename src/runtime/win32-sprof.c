@@ -482,6 +482,10 @@ int win32_sprof_capture(struct win32_sprof* state, struct thread* thread)
             : *os_context_register_addr(&context, reg_CFP);
         end = state->snapshot.foreignp ? (uword_t)access_control_stack_pointer(thread)
             : *os_context_register_addr(&context, reg_CSP);
+        /* Lisp may save CFP and LR at CSP before advancing it. Published
+         * foreign-call bounds already include that frame. */
+        if (!state->snapshot.foreignp && end >= low && end < high)
+            end = high - end < 2*N_WORD_BYTES ? high : end + 2*N_WORD_BYTES;
         start = end >= low && end-low > SNAPSHOT_BYTES ? end-SNAPSHOT_BYTES : low;
 #else
         start = *os_context_sp_addr(&context);

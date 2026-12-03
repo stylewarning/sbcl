@@ -76,6 +76,43 @@
           sb-sprof-test::*sprof-loop-test-max-samples* 100)
     (sb-sprof-test:run-tests)))
 
+#+arm64
+(progn
+  ;; Hold the normal return sequence between MOV CSP,CFP and the load of
+  ;; (CFP, LR). Both saved words are above the published stack extent here.
+  (sb-vm::define-vop (sprof-hold-epilogue)
+    (:temporary (:sc sb-vm::non-descriptor-reg) old-csp)
+    (:temporary (:sc sb-vm::non-descriptor-reg) count)
+    (:generator 1
+      (sb-assem:assemble ()
+        (sb-assem:inst mov old-csp sb-vm::csp-tn)
+        (sb-assem:inst mov sb-vm::csp-tn sb-vm::cfp-tn)
+        (sb-assem:inst movz count #x800 16)
+        again
+        (sb-assem:inst sub count count 1)
+        (sb-assem:inst cbnz count again)
+        (sb-assem:inst mov sb-vm::csp-tn old-csp))))
+  (defun sprof-epilogue () (sb-sys:%primitive sprof-hold-epilogue))
+  (declaim (notinline sprof-arm64-frames))
+  (defun sprof-arm64-frames (n leaf)
+    (cond ((zerop n) (funcall leaf) 0)
+          (t (1+ (sprof-arm64-frames (1- n) leaf)))))
+  (compile 'sprof-epilogue)
+  (compile 'sprof-arm64-frames)
+  (with-test (:name :arm64-sprof-frames)
+    (dolist (mode '(:time :alloc))
+      (let ((leaf (if (eq mode ':time) 'sprof-epilogue 'consalot)))
+        (sb-sprof:with-profiling (:reset t :mode mode :max-samples 20 :sample-interval .002
+                                  :threads (list sb-thread:*current-thread*))
+          (sb-sys:without-gcing (sprof-arm64-frames 100 leaf)))
+        (let* ((graph (sb-sprof:report :type nil))
+               (nodes (sb-sprof::graph-vertices graph))
+               (caller (find 'sprof-arm64-frames nodes :key #'sb-sprof::node-name)))
+          (assert (find leaf nodes :key #'sb-sprof::node-name))
+          (assert (find 'sb-sprof::unavailable-frames nodes :key #'sb-sprof::node-name))
+          (assert (and caller (> (sb-sprof::node-accrued-count caller)
+                                 (/ (sb-sprof::call-graph-nsamples graph) 2)))))))))
+
 ;;; Windows sampling and lifetime regressions.
 #+win32
 (progn

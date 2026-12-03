@@ -468,9 +468,8 @@ static int gather_trace_from_frame(struct thread* thread, uword_t* fp,
         }
     }
 #elif defined LISP_FEATURE_ARM64
-    /* DEFINE-ALLOC-TRAMP saves (CFP, LR) at the published CSP. Starting
-     * at CFP would skip the allocating function's return address. */
-    uword_t frame = (uword_t)access_control_stack_pointer(thread), words[2];
+    /* DEFINE-ALLOC-TRAMP publishes a frame containing the allocation site. */
+    uword_t frame = (uword_t)access_control_frame_pointer(thread), words[2];
     while (read_frame(thread, NULL, frame, words)) {
         if (!component_ptr_from_pc((void*)words[1])) break;
         STORE_PC(*trace, len, words[1]);
