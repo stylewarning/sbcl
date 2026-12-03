@@ -21,7 +21,8 @@
   longer profiling runs give better results. Under heavy CPU contention, a
   larger interval reduces missed samples; consult the reported loss counters.
   Wallclock sampling also observes sleeping and blocked threads, and its total
-  sampled time adds across threads.
+  sampled time adds across threads. If a scan overruns, `missed-ticks`
+  counts the timer intervals skipped; that time is not attributed to any thread.
 
   Windows reports capture failures, bounded stack snapshots, timer overruns,
   and missed CPU samples. Missed intervals do not produce duplicate samples.

@@ -346,8 +346,9 @@ int win32_sprof_wait(struct win32_sprof* state)
     if (!state->deadline.QuadPart) state->deadline.QuadPart = now.QuadPart;
     state->deadline.QuadPart += period;
     if (state->deadline.QuadPart <= now.QuadPart) {
-        ++state->counters[MISSED_TICKS];
-        state->deadline.QuadPart = now.QuadPart + period;
+        int64_t missed = 1 + (now.QuadPart - state->deadline.QuadPart) / period;
+        state->counters[MISSED_TICKS] += missed;
+        state->deadline.QuadPart += missed * period;
     }
     LARGE_INTEGER due;
     due.QuadPart = -(int64_t)((state->deadline.QuadPart-now.QuadPart)
@@ -443,8 +444,7 @@ static int cpu_sample_due(struct win32_sprof* state, struct thread* thread)
     return due;
 }
 
-/* Return a prepared trace, no sample, or -1 if resumption failed. The caller
- * reports errors only after leaving WITHOUT-GCING. */
+/* The caller reports errors only after leaving WITHOUT-GCING. */
 int win32_sprof_capture(struct win32_sprof* state, struct thread* thread)
 {
     if (!sprof_sampling_enabled(thread) || thread == get_sb_vm_thread()) return 0;
@@ -458,17 +458,8 @@ int win32_sprof_capture(struct win32_sprof* state, struct thread* thread)
     memset(&state->context, 0, sizeof state->context);
     state->context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
     state->snapshot.size = 0;
-    int priority = GetThreadPriority(handle);
     DWORD suspended = SuspendThread(handle);
     if (suspended == (DWORD)-1) goto failed;
-    /* GetThreadContext needs the target to service a kernel APC. A ready
-     * thread can otherwise wait an entire scheduling quantum per competitor.
-     * Raise its priority only while suspended, and restore it BEFORE resuming
-     * user code. Never lower an already higher priority or change an external
-     * suspension. Failure to obtain the boost still permits ordinary capture. */
-    int boosted = suspended == 0 && priority != THREAD_PRIORITY_ERROR_RETURN
-        && priority < THREAD_PRIORITY_HIGHEST
-        && SetThreadPriority(handle, THREAD_PRIORITY_HIGHEST);
     int captured = 0;
     if (suspended == 0 && GetThreadContext(handle, &state->context)) {
         os_context_t context = { .win32_context = &state->context };
@@ -503,10 +494,8 @@ int win32_sprof_capture(struct win32_sprof* state, struct thread* thread)
             }
         }
     }
-    int restored = !boosted || SetThreadPriority(handle, priority);
     /* Balance exactly the suspension we acquired, including skipped targets. */
     if (ResumeThread(handle) == (DWORD)-1) return -1;
-    if (!restored) return -3;
     if (captured == 1) {
         os_context_t context = { .win32_context = &state->context };
         int prepared = sprof_prepare_trace(thread, &context, &state->snapshot, &state->trace);

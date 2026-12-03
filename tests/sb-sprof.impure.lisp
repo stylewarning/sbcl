@@ -364,6 +364,34 @@
     (assert (notany (lambda (thread) (equal "SPROF timer" (sb-thread:thread-name thread)))
                     (sb-thread:list-all-threads))))
 
+  (with-test (:name :windows-sprof-wallclock-overrun)
+    (let* ((ticks 0) (resumed (sb-thread:make-semaphore))
+           (ready (sb-thread:make-semaphore)) (park (sb-thread:make-semaphore))
+           (workers (loop repeat 16 collect
+                          (sb-thread:make-thread
+                           (lambda ()
+                             (sb-thread:signal-semaphore ready)
+                             (sb-thread:wait-on-semaphore park))))))
+      (sb-int:encapsulate 'sb-sprof::win32-sprof-wait 'slow-scan
+                          (lambda (wait state)
+                            (prog1 (funcall wait state)
+                              (case (incf ticks)
+                                (1 (sleep .08))
+                                (2 (sb-thread:signal-semaphore resumed))))))
+      (unwind-protect
+           (progn
+             (dotimes (i (length workers)) (sb-thread:wait-on-semaphore ready))
+             (sb-sprof:with-profiling (:reset t :mode ':time :sample-interval .005
+                                       :threads workers :max-samples (* 2 (length workers)))
+               (assert (sb-thread:wait-on-semaphore resumed :timeout 10)))
+             (let ((graph (sprof-result)))
+               (assert (= (length workers) (length (sb-sprof::call-graph-sampled-threads graph))))
+               (assert (>= (getf (sb-sprof::call-graph-diagnostics graph) ':missed-ticks) 10))))
+        (sb-int:unencapsulate 'sb-sprof::win32-sprof-wait 'slow-scan)
+        (sb-thread:signal-semaphore park (length workers))
+        (mapc #'sb-thread:join-thread workers)
+        (sb-sprof:reset))))
+
   (with-test (:name :windows-sprof-cpu-polling)
     (let ((polls 0))
       (sb-int:encapsulate 'sb-sprof::windows-sample-thread 'poll-count

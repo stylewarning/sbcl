@@ -28,9 +28,8 @@
 ;;;; While the target is suspended, capture must not allocate, call Lisp, or
 ;;;; acquire user-space locks: the target might hold those locks. Every
 ;;;; successful suspension is balanced, including an existing suspension
-;;;; which causes capture to be skipped. A temporary priority boost helps
-;;;; GetThreadContext under contention and is undone before resuming the
-;;;; target. The sampler itself runs at above-normal priority.
+;;;; which causes capture to be skipped. Only the sampler changes its own
+;;;; priority; sampling never overwrites a target's priority.
 ;;;;
 ;;;; Only after resumption does the sampler unwind the copied stack and
 ;;;; stabilize Lisp PCs as code serial numbers and offsets, still with GC
@@ -101,9 +100,7 @@
                 ((= captured -1)
                  (error "SPROF could not resume sampled thread ~S" thread))
                 ((= captured -2)
-                 (error "SPROF could not query Windows CPU accounting or scheduler state"))
-                ((= captured -3)
-                 (error "SPROF could not restore sampled thread priority for ~S" thread))))))))
+                 (error "SPROF could not query Windows CPU accounting or scheduler state"))))))))
 
 (defun windows-profiler-loop (profiler threads)
   (handler-case
