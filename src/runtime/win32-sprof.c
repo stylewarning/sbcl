@@ -10,7 +10,7 @@
 #ifdef LISP_FEATURE_X86_64
 #include <dbghelp.h>
 
-extern char call_into_lisp_return[];
+extern char call_into_lisp_return[], call_into_lisp_root_return[];
 extern uword_t win64_seh_trampoline;
 
 /* Stack reads are confined to [low, high): a copy of a suspended thread's
@@ -19,6 +19,7 @@ struct stack_reader {
     struct thread* thread;
     uword_t low, high;
     char* copy;
+    STACKFRAME64 frame;
 };
 
 static int read_stack(struct stack_reader* reader, uword_t address,
@@ -62,6 +63,11 @@ static PVOID CALLBACK function_table(HANDLE token, DWORD64 pc)
 static DWORD64 CALLBACK module_base(HANDLE token, DWORD64 pc)
 {
     (void)token;
+    /* A registered function table's RVAs need not be relative to a PE
+     * image (or even to the start of its VirtualAlloc reservation). */
+    DWORD64 base;
+    if (RtlLookupFunctionEntry(pc, &base, NULL)) return base;
+    /* A native leaf in an image need not have a function table entry. */
     MEMORY_BASIC_INFORMATION info;
     return VirtualQuery((void*)pc, &info, sizeof info) && info.Type == MEM_IMAGE
         ? (DWORD64)info.AllocationBase : 0;
@@ -120,27 +126,36 @@ static int native_frame_step(struct stack_reader* reader, CONTEXT* registers,
     if (callback_wrapper_return_p(pc)) return callback_wrapper_step(reader, registers);
     DWORD64 image;
     PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(pc, &image, NULL);
-    if (!function && !interrupted) return 0;
-    if (reader->copy) {
-        /* There is only one timer thread. Allocators never enter DbgHelp. */
-        STACKFRAME64 frame;
-        memset(&frame, 0, sizeof frame);
-        frame.AddrPC.Offset = pc;
-        frame.AddrStack.Offset = sp;
-        frame.AddrFrame.Offset = registers->Rbp;
-        frame.AddrPC.Mode = frame.AddrStack.Mode = frame.AddrFrame.Mode = AddrModeFlat;
-        /* The first call can return the initial frame without unwinding it. */
-        for (int attempt = 0; attempt < 2 && frame.AddrPC.Offset == pc; ++attempt)
-            if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, (HANDLE)reader,
-                             (HANDLE)reader->thread->os_thread, &frame, registers,
-                             read_memory, function_table, module_base, NULL)) break;
-        if (frame.AddrPC.Offset == pc) return 0;
-        registers->Rip = frame.AddrPC.Offset;
-        registers->Rsp = frame.AddrStack.Offset;
-    } else if (!function) {
-        if (!read_stack(reader, sp, &pc, 1)) return 0;
+    if (!function) {
+        if (!interrupted || !read_stack(reader, sp, &pc, 1)
+            || (!component_ptr_from_pc((void*)pc) && !RtlLookupFunctionEntry(pc, &image, NULL)))
+            return 0;
         registers->Rip = pc;
         registers->Rsp = sp + N_WORD_BYTES;
+    } else if (reader->copy) {
+        /* There is only one timer thread. Allocators never enter DbgHelp. */
+        STACKFRAME64* frame = &reader->frame;
+        /* Continue only at the exact cursor returned by StackWalk64. Any
+         * intervening manual frame step has advanced RSP since then. */
+        int first = frame->AddrPC.Offset != pc || frame->AddrStack.Offset != sp;
+        if (first) {
+            memset(frame, 0, sizeof *frame);
+            frame->AddrPC.Offset = pc;
+            frame->AddrStack.Offset = sp;
+            frame->AddrFrame.Offset = registers->Rbp;
+            frame->AddrPC.Mode = frame->AddrStack.Mode = frame->AddrFrame.Mode = AddrModeFlat;
+        }
+        for (;;) {
+            if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, (HANDLE)reader,
+                             (HANDLE)reader->thread->os_thread, frame, registers,
+                             read_memory, function_table, module_base, NULL)) return 0;
+            /* The first result can describe the interrupted frame itself.
+             * Recursion can repeat its PC, but not its stack pointer. */
+            if (!first || frame->AddrPC.Offset != pc || frame->AddrStack.Offset != sp) break;
+            first = 0;
+        }
+        registers->Rip = frame->AddrPC.Offset;
+        registers->Rsp = frame->AddrStack.Offset;
     } else {
         PVOID handler_data;
         DWORD64 establisher_frame;
@@ -148,9 +163,7 @@ static int native_frame_step(struct stack_reader* reader, CONTEXT* registers,
         RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, pc, function, registers,
                          &handler_data, &establisher_frame, NULL);
     }
-    if (!function && !component_ptr_from_pc((void*)registers->Rip)
-        && !RtlLookupFunctionEntry(registers->Rip, &image, NULL)) return 0;
-    return registers->Rsp > sp;
+    return registers->Rsp > sp && registers->Rsp <= reader->high;
 }
 
 static int lisp_frame_step(struct stack_reader* reader, CONTEXT* registers)
@@ -165,10 +178,11 @@ static int lisp_frame_step(struct stack_reader* reader, CONTEXT* registers)
 }
 
 /* Lisp frames are unwound by their frame pointers, native frames by their
- * PE unwind data. Lisp calls C through the SEH trampoline, which keeps the
+ * Win64 unwind data. Lisp calls C through the SEH trampoline, which keeps the
  * Lisp return PC in R15, and C calls Lisp through call_into_lisp_, as from
  * an alien callback. Keep intervening native frames when we reach more Lisp
- * code. A suspended thread's copied stack is unwound after it resumes. */
+ * code. The first call into Lisp has its own return PC: nothing above it
+ * can contribute a Lisp caller. Unwind a suspended thread only after resumption. */
 int win32_sprof_unwind(struct thread* thread, os_context_t* context,
                        struct sprof_snapshot* snapshot, uword_t* pcs,
                        int limit, int allocation)
@@ -176,7 +190,7 @@ int win32_sprof_unwind(struct thread* thread, os_context_t* context,
     CONTEXT registers = *context->win32_context;
     uword_t low = (uword_t)thread->control_stack_start;
     uword_t high = (uword_t)thread->control_stack_end;
-    struct stack_reader reader = {thread, registers.Rsp, high, NULL};
+    struct stack_reader reader = {.thread = thread, .low = registers.Rsp, .high = high};
     if (snapshot) {
         reader.low = snapshot->start;
         reader.high = snapshot->start + snapshot->size;
@@ -187,6 +201,7 @@ int win32_sprof_unwind(struct thread* thread, os_context_t* context,
     for (int depth = 0; depth < 2*TRACE_BUFFER_LEN && len < limit; ++depth) {
         uword_t pc = registers.Rip;
         if (!pc || (sword_t)pc < 0 || (pc >= low && pc < high)) break;
+        if (pc == (uword_t)call_into_lisp_root_return) break;
         if (component_ptr_from_pc((void*)pc)) {
             allocation = 0;
             pcs[len++] = pc;

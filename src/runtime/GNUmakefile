@@ -83,7 +83,6 @@ ifndef LISP_FEATURE_WIN32
 COMMON_SRC += run-program.c
 else
 COMMON_SRC += win32-sprof.c
-OS_LIBS += -ldbghelp
 endif
 
 C_SRC = $(COMMON_SRC) ${ARCH_SRC} ${OS_SRC} ${GC_SRC}

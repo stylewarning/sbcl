@@ -461,26 +461,65 @@
 
   #+x86-64
   (progn
+    (defun sprof-some-trace (predicate)
+      (sb-sprof:map-traces
+       (lambda (thread trace)
+         (declare (ignore thread))
+         (let (frames)
+           (sb-sprof::map-trace-pc-locs
+            (lambda (info pc)
+              (push (if (typep info 'sb-di:debug-fun)
+                        (sb-di:debug-fun-name info)
+                        pc)
+                    frames))
+            trace)
+           (when (funcall predicate frames) (return-from sprof-some-trace t))))
+       sb-sprof::*samples*))
+
     (defun sprof-through-c ()
-      (sb-alien:with-alien ((call (function sb-alien:int sb-alien:system-area-pointer)
+      (sb-alien:with-alien ((call (function sb-alien:int sb-alien:system-area-pointer sb-alien:int)
                                   :extern "sprof_call_callback"))
-        (assert (= 1 (sb-alien:alien-funcall call (sb-alien:alien-sap
-                                                   (sb-alien:alien-callable-function 'sprof-callback)))))))
+        (assert (= 7 (sb-alien:alien-funcall
+                      call (sb-alien:alien-sap (sb-alien:alien-callable-function 'sprof-callback))
+                      6)))))
 
     (with-test (:name :windows-sprof-mixed-stack)
-      (dolist (mode '(:time :alloc))
+      (dolist (mode '(:cpu :time :alloc))
         (sb-sprof:with-profiling (:reset t :mode mode :sample-interval .002
                                   :threads (list sb-thread:*current-thread*))
-          (sprof-through-c))
-        (let* ((graph (sprof-result))
-               (outer (sprof-node graph 'sprof-through-c))
-               (inner (sprof-node graph (if (eq mode ':alloc) 'sprof-allocate 'sprof-work))))
-          (assert (and outer inner
-                       (some (lambda (node)
-                               (and (stringp (sb-sprof::node-debug-info node))
-                                    (sb-sprof::in-caller-closure-p outer node)
-                                    (sb-sprof::in-caller-closure-p node inner)))
-                             (sb-sprof::graph-vertices graph))))))))
+          (dotimes (i (if (eq mode ':cpu) 6 1)) (sprof-through-c)))
+        (sprof-result)
+        (assert
+         (sprof-some-trace
+          (lambda (frames)
+            (let* ((inner (member (if (eq mode ':alloc) 'sprof-allocate 'sprof-work) frames))
+                   (outer (position 'sprof-through-c inner)))
+              (and outer
+                   ;; All six recursive native callers have the same return PC.
+                   (loop for pc in inner repeat outer
+                         thereis (and (integerp pc) (= 6 (count pc inner :end outer)))))))))))
+
+    (sb-alien:define-alien-routine "sprof_make_counter" sb-alien:system-area-pointer)
+    (sb-alien:define-alien-routine "sprof_free_counter" sb-alien:int
+      (code sb-alien:system-area-pointer))
+    (defun sprof-run-counter (code)
+      (assert (zerop (sb-alien:alien-funcall
+                      (sb-alien:sap-alien code (function sb-alien:int sb-alien:int)) 100000000))))
+
+    (with-test (:name :windows-sprof-dynamic-function-table)
+      (let* ((code (sprof-make-counter)) (base (sb-sys:sap-int code)))
+        (assert (plusp base))
+        (unwind-protect
+             (progn
+               (sb-sprof:with-profiling (:reset t :mode :time :sample-interval .002
+                                         :threads (list sb-thread:*current-thread*))
+                 (dotimes (i 4) (sprof-run-counter code)))
+               (sprof-result)
+               (assert (sprof-some-trace
+                        (lambda (frames)
+                          (and (integerp (car frames)) (<= base (car frames) (+ base 15))
+                               (member 'sprof-run-counter (cdr frames)))))))
+          (assert (= 1 (sprof-free-counter code)))))))
 
   (with-test (:name :windows-sprof-concurrent-allocation)
     (flet ((measure (parallel)

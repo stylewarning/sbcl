@@ -4,6 +4,7 @@
 
 #ifdef _WIN32
 # include <handleapi.h>
+# include <memoryapi.h>
 # include <process.h>
 # include <processthreadsapi.h>
 # include <synchapi.h> // for WaitForSingleObject
@@ -54,10 +55,57 @@ int minimal_perftest(void* ptr, int n_calls)
   return 0;
 }
 
-int sprof_call_callback(int (*callback)(void))
+#if defined(_WIN32) && defined(__x86_64__)
+__attribute__((noinline)) int sprof_call_callback(int (*callback)(void), int depth)
 {
-    return 1 + callback(); /* Keep the native frame on the stack. */
+    /* The Lisp caller's PC is carried in R15 around a foreign call. Make the
+     * unwinder recover it, rather than finding it still in the register. */
+    __asm__ volatile ("xor %%r15d, %%r15d" ::: "r15", "cc");
+    if (depth) {
+        volatile int result = sprof_call_callback(callback, depth-1);
+        return result + 1;
+    }
+    return 1 + callback();
 }
+
+/* A one-function JIT fixture. The saved zero ensures that unwinding the
+ * countdown as a leaf cannot accidentally find the Lisp caller. */
+struct sprof_counter {
+    RUNTIME_FUNCTION function;
+    DWORD padding;
+    unsigned char code[16], unwind[8];
+};
+
+void* sprof_make_counter(void)
+{
+    static const struct sprof_counter fixture = {
+        { .BeginAddress = 0, .EndAddress = 13, .UnwindData = 16 }, 0,
+        { 0x6a, 0,                          /* pushq $0 */
+          0xff, 0xc9, 0x75, 0xfc,           /* 1: decl %ecx; jnz 1b */
+          0x31, 0xc0,                       /* xorl %eax,%eax */
+          0x48, 0x83, 0xc4, 8, 0xc3 },      /* addq $8,%rsp; ret */
+        { 1, 2, 1, 0, 2, 2, 0, 0 }          /* UWOP_ALLOC_SMALL, 8 bytes */
+    };
+    struct sprof_counter* p = VirtualAlloc(NULL, sizeof *p, MEM_RESERVE | MEM_COMMIT,
+                                           PAGE_READWRITE);
+    if (!p) return NULL;
+    *p = fixture;
+    DWORD old;
+    /* The registered base differs even from the reservation's base. */
+    if (VirtualProtect(p, sizeof *p, PAGE_EXECUTE_READ, &old)
+        && FlushInstructionCache(GetCurrentProcess(), p, sizeof *p)
+        && RtlAddFunctionTable(&p->function, 1, (DWORD64)p->code))
+        return p->code;
+    VirtualFree(p, 0, MEM_RELEASE);
+    return NULL;
+}
+
+int sprof_free_counter(void* code)
+{
+    struct sprof_counter* p = CONTAINING_RECORD(code, struct sprof_counter, code);
+    return RtlDeleteFunctionTable(&p->function) && VirtualFree(p, 0, MEM_RELEASE);
+}
+#endif
 
 void*
 #ifdef _WIN32

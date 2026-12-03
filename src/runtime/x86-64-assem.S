@@ -121,26 +121,29 @@ GNAME(funcall1_switching_stack):
 /* macros to save and restore the callee-saved regs which are
  * potentially clobbered by Lisp, but which are guaranteed to be
  * preserved across functions calls in accordance with the ABI.
- * I do not understand why this is adequate for Windows calling
- * convention, which additionally specifies RDI and RSI as preserved.
+ * The C wrappers use the SysV ABI for these calls even on Win64.
  */
 #define PUSH_C_NONVOLATILE_REGS \
  push %rbx ; push %r12 ; push %r13 ; push %r14 ; push %r15
 #define POP_C_NONVOLATILE_REGS \
  pop %r15 ; pop %r14 ; pop %r13 ; pop %r12 ; pop %rbx
 
-/* We don't worry too much about saving registers
- * here, because we never expect to return from the initial call to lisp
- * anyway */
-
 	.align	align_16byte,0x90
 GNAME(call_into_lisp_first_time_):
 GNAME(lspmain): # so much easier to type 'b lspmain' in gdb
+#ifdef LISP_FEATURE_WIN32
+	/* Already on the control stack. Give this invocation a distinct
+	 * return PC so an unwinder need not traverse native startup frames. */
+	mov	$1,%r11d
+	jmp	Lwin_entry
+#else
+	/* This stack-switching initial call is not expected to return. */
 	push	%rbp		# Save old frame pointer.
 	mov	%rsp,%rbp	# Establish new frame.
 	LOAD_PIC_VAR(all_threads, %rax)
 	mov     THREAD_CONTROL_STACK_END_OFFSET(%rax) ,%rsp
 	jmp     Lstack
+#endif
 
 	.text
 	.globl  GNAME(call_into_lisp_)
@@ -158,14 +161,14 @@ GNAME(lspmain): # so much easier to type 'b lspmain' in gdb
 	.align	align_16byte,0x90
 GNAME(call_into_lisp_):
 #ifdef SUPPORT_FOMIT_FRAME_POINTER
+	xor	%r11d,%r11d
+Lwin_entry:
 	mov	%rbp,%rax
 #endif
 	push	%rbp		# Save old frame pointer.
 	mov	%rsp,%rbp	# Establish new frame.
 Lstack:
 #ifdef SUPPORT_FOMIT_FRAME_POINTER
-	/* If called through call_into_lisp_first_time, %r15 becomes invalid
-	 * here, but we will not return in that case. */
 	push	%r15
 	mov	%rax,%r15
 #endif
@@ -211,6 +214,10 @@ Lzero:
 Lcall:
 	LOAD_PIC_VAR(gc_card_mark, reg_NULL)
 	sub	NIL_CARDTABLE_DISP, reg_NULL
+#ifdef LISP_FEATURE_WIN32
+	test	%r11d,%r11d
+	jnz	Lroot_call
+#endif
 	call	*CLOSURE_FUN_OFFSET(%rax)
 #ifdef LISP_FEATURE_WIN32
 	.globl	GNAME(call_into_lisp_return)
@@ -246,6 +253,13 @@ LsingleValue:
 	leave
 #endif
 	ret
+#ifdef LISP_FEATURE_WIN32
+Lroot_call:
+	call	*CLOSURE_FUN_OFFSET(%rax)
+	.globl	GNAME(call_into_lisp_root_return)
+GNAME(call_into_lisp_root_return):
+	jmp	GNAME(call_into_lisp_return)
+#endif
 	SIZE(GNAME(call_into_lisp_))
 
 	.text

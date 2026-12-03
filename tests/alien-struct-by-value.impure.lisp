@@ -546,6 +546,32 @@
       (assert (= (slot result 'm1) 0))
       (assert (= (slot result 'm2) 1)))))
 
+#+(and win32 x86-64) (require :sb-sprof)
+#+(and win32 x86-64)
+(progn
+  (defun profiled-struct-callback ()
+    (with-alien-callable
+        ((cb (struct medium-align-8) ((a int) (b int) (c int) (d int) (e int) (f int))
+           ;; Sample only inside the callback: reaching the Lisp caller requires
+           ;; unwinding past both the stack arguments and the hidden result pointer.
+           (sb-sprof:with-profiling (:reset t :mode ':time :sample-interval .002
+                                     :threads (list sb-thread:*current-thread*))
+             (sleep .1))
+           (with-alien ((s (struct medium-align-8)))
+             (setf (slot s 'm0) (+ a d) (slot s 'm1) (+ b e) (slot s 'm2) (+ c f))
+             s)))
+      (let ((s (alien-funcall cb 1 2 3 4 5 6)))
+        (assert (and (= 5 (slot s 'm0)) (= 7 (slot s 'm1)) (= 9 (slot s 'm2)))))))
+  (compile 'profiled-struct-callback)
+  (with-test (:name :profile-callback-with-stack-args-and-struct-result)
+    (unwind-protect
+         (progn
+           (profiled-struct-callback)
+           (assert (find 'profiled-struct-callback
+                         (sb-sprof::graph-vertices (sb-sprof:report :type nil))
+                         :key #'sb-sprof::node-name)))
+      (sb-sprof:reset))))
+
 ;;;; Union-by-value tests
 
 ;;; Small union (8 bytes) - fits in one register
