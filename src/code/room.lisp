@@ -204,9 +204,9 @@
          (end (get-lisp-obj-address end))
          (first-byte (floor (- start dynamic-space-start)
                            (ash 8 n-lowtag-bits)))
-        (last-byte (ceiling (- end dynamic-space-start n-lowtag-bits)
+        (last-byte (ceiling (- end dynamic-space-start)
                             (ash 8 n-lowtag-bits))))
-    (loop for byte from first-byte to last-byte
+    (loop for byte from first-byte below last-byte
           do (dotimes (bit 8)
                (when (logbitp bit (deref allocation-bitmap byte))
                  (let ((position (+ dynamic-space-start
@@ -409,7 +409,9 @@ We could try a few things to mitigate this:
             (map-objects-in-discontiguous-range
              fun
              (%make-lisp-obj (sap-int start))
-             (%make-lisp-obj (sap-int end))
+             ;; BYTES-USED counts occupied lines, not the offset of the
+             ;; last live object. The allocation bitmap identifies holes.
+             (%make-lisp-obj (+ (sap-int base) (* (1+ end-page) gencgc-page-bytes)))
              generation-mask)))))
     (setq start-page (1+ end-page))))
 

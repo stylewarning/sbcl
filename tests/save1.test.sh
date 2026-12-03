@@ -46,4 +46,61 @@ run_sbcl_with_core "$tmpcore" --noinform --no-userinit --no-sysinit --noprint <<
 EOF
 check_status_maybe_lose "SAVE-LISP-AND-DIE NOPURIFY" $? 0 "(unpurified core ran)"
 
+# Saving an active Windows profile must stop the sampler and discard native
+# state. The saved core must support starting a new profile in every mode.
+run_sbcl --eval '(progn #-win32 (sb-ext:exit :code #+sparc 104 #-sparc 105))' --quit
+case $? in
+    0)
+        for profile in cpu time alloc aborted-time; do
+            mode=${profile#aborted-}
+            run_sbcl <<EOF
+  (require :sb-sprof)
+  (sb-sprof:start-profiling :mode ':$mode :sample-interval .01)
+  (sleep .05)
+  (when (eq ':$profile ':aborted-time)
+    (let ((worker (sb-sprof::windows-profiler-thread sb-sprof::*windows-profiler*)))
+      (sb-thread:terminate-thread worker)
+      (sb-thread:join-thread worker :default nil)))
+  (sb-ext:save-lisp-and-die "$tmpcore")
+EOF
+            check_status_maybe_lose "Saving $profile profiler state" $? 0 "(saved core)"
+            run_sbcl_with_core "$tmpcore" <<EOF
+  (assert (null sb-sprof::*profiling*))
+  (assert (null sb-sprof::*windows-profiler*))
+  (assert (null sb-sprof::*samples*))
+  (sb-sprof:start-profiling :mode ':$mode :sample-interval .01)
+  (dotimes (i 10000) (make-array 100))
+  (sleep .05)
+  (sb-sprof:stop-profiling)
+  (sb-sprof:report :type nil)
+  (sb-sprof:reset)
+  (sb-ext:exit :code $EXIT_LISP_WIN)
+EOF
+            check_status_maybe_lose "Restarting after $profile profiling" $?
+        done
+        ;;
+    104) ;;
+    105)
+        # A Unix core retains Lisp traces, not timers or raw buffer pointers.
+        run_sbcl <<EOF
+  (require ':sb-sprof)
+  (sb-sprof:start-profiling :mode ':time :sample-interval .01 :max-samples 3)
+  (loop repeat 500 until (= sb-sprof::trace-count 3) do (sleep .01))
+  (assert (= sb-sprof::trace-count 3))
+  (sb-ext:save-lisp-and-die "$tmpcore")
+EOF
+        check_status_maybe_lose "Saving profiler traces" $? 0 "(saved core)"
+        run_sbcl_with_core "$tmpcore" <<EOF
+  (assert (null sb-sprof::*profiling*))
+  (let ((n 0))
+    (sb-sprof:map-traces (lambda (thread trace) (declare (ignore thread trace)) (incf n))
+                         sb-sprof::*samples*)
+    (assert (= n 3)))
+  (sb-ext:exit :code $EXIT_LISP_WIN)
+EOF
+        check_status_maybe_lose "Restoring profiler traces" $?
+        ;;
+    *) exit $EXIT_LOSE ;;
+esac
+
 exit $EXIT_TEST_WIN

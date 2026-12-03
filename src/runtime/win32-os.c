@@ -509,6 +509,7 @@ typedef struct _UNWIND_INFO {
 } UNWIND_INFO;
 
 static struct win64_seh_data { RUNTIME_FUNCTION rt; } seh_data;
+uword_t win64_seh_trampoline;
 
 void set_up_win64_seh_thunk(lispobj* asm_routine)
 {
@@ -537,6 +538,7 @@ void set_up_win64_seh_thunk(lispobj* asm_routine)
 
     BOOLEAN ok = RtlAddFunctionTable(rt, 1, (DWORD64)ui);
     gc_assert(ok);
+    win64_seh_trampoline = (uword_t)asm_routine;
 }
 #endif
 

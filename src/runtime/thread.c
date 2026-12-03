@@ -407,11 +407,10 @@ void create_main_lisp_thread(lispobj function) {
 #ifdef COLLECT_GC_STATS
     atexit(summarize_gc_stats);
 #endif
-    /* WIN32 has a special stack arrangement, calling
-     * call_into_lisp_first_time will put the new stack in the middle
-     * of the current stack */
+    /* On Win64 the first-time entry marks the root without switching stacks. */
 #if (defined LISP_FEATURE_X86 || defined LISP_FEATURE_X86_64) \
-    && !defined LISP_FEATURE_WIN32 && !defined RUN_MAIN_THREAD_ON_OS_STACK
+    && (!defined LISP_FEATURE_WIN32 || defined LISP_FEATURE_X86_64) \
+    && !defined RUN_MAIN_THREAD_ON_OS_STACK
     call_into_lisp_first_time(function, NULL, 0);
 #else
     funcall0(function);
@@ -471,6 +470,27 @@ init_new_thread(struct thread *th,
 #endif
 }
 
+static void destroy_thread_sync_objects(struct thread *th)
+{
+    struct extra_thread_data *data = thread_extra_data(th);
+    os_sem_destroy(&data->sprof_sem);
+#if HAVE_GC_STW_SIGNAL
+    os_sem_destroy(&data->state_sem);
+    os_sem_destroy(&data->state_not_running_sem);
+    os_sem_destroy(&data->state_not_stopped_sem);
+#endif
+#ifdef LISP_FEATURE_WIN32
+    for (int i = 0; i < NUM_PRIVATE_EVENTS; ++i)
+        CloseHandle(thread_private_events(th,i));
+#endif
+}
+
+void free_unstarted_thread(struct thread *th)
+{
+    destroy_thread_sync_objects(th);
+    free_thread_struct(th);
+}
+
 static void
 unregister_thread(struct thread *th,
                   init_thread_data __attribute__((unused)) *scribble)
@@ -517,22 +537,7 @@ unregister_thread(struct thread *th,
     gc_assert(lock_ret);
 
     arch_os_thread_cleanup(th);
-
-    __attribute__((unused)) struct extra_thread_data *semaphores = thread_extra_data(th);
-#ifdef LISP_FEATURE_UNIX
-    os_sem_destroy(&semaphores->sprof_sem);
-#endif
-#if HAVE_GC_STW_SIGNAL
-    os_sem_destroy(&semaphores->state_sem);
-    os_sem_destroy(&semaphores->state_not_running_sem);
-    os_sem_destroy(&semaphores->state_not_stopped_sem);
-#endif
-
-#if defined(LISP_FEATURE_WIN32)
-    int i;
-    for (i = 0; i<NUM_PRIVATE_EVENTS; ++i)
-        CloseHandle(thread_private_events(th,i));
-#endif
+    destroy_thread_sync_objects(th);
     /* Thread structs are reused and their guard pages are not
      * reestablished. */
     if (!th->state_word.control_stack_guard_page_protected)
@@ -628,7 +633,11 @@ void* new_thread_trampoline(void* arg)
     // - that the pinning mechanism works as designed, and not just by accident.
     // - that the initial stack does not contain a lisp pointer after it is not needed.
     //   (a regression test asserts that not even a THREAD instance is on the stack)
+#if defined LISP_FEATURE_WIN32 && defined LISP_FEATURE_X86_64
+    call_into_lisp_first_time(startfun, (lispobj[]){(lispobj)lispthread}, 1);
+#else
     funcall1(startfun, (lispobj)lispthread); // both pinned
+#endif
     // Close the GC region and unlink from all_threads
     unregister_thread(th, SCRIBBLE);
 
@@ -861,7 +870,12 @@ callback_wrapper_trampoline(lispobj arg0, lispobj arg1, lispobj arg2)
 
         WITH_GC_AT_SAFEPOINTS_ONLY()
         {
+#if defined LISP_FEATURE_WIN32 && defined LISP_FEATURE_X86_64
+            call_into_lisp_first_time(StaticSymbolFunction(ENTER_FOREIGN_CALLBACK),
+                                      (lispobj[]){arg0,arg1,arg2}, 3);
+#else
             funcall3(StaticSymbolFunction(ENTER_FOREIGN_CALLBACK), arg0,arg1,arg2);
+#endif
         }
         detach_os_thread(&scribble);
         return;

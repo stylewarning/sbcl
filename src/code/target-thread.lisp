@@ -290,17 +290,24 @@ may be 0 if THREAD has not completed its initialization; second, the
 OS thread with the returned ID may have already exited.")
 
 ;;; Ensure that THREAD is in *ALL-THREADS*.
-(defmacro update-all-threads (key thread)
-  `(let ((addr ,key))
-     (barrier (:read))
-     (let ((old *all-threads*))
-       (loop
-         ;; If ADDR exists, then we have a bug in the thread exit handler.
-         ;; The workaround here would be to delete the old thread first,
-         ;; but I'd rather find out about the bug than bury it.
-         (aver (not (avl-find addr old)))
-         (let ((new (avl-insert old addr ,thread)))
-           (when (eq old (setq old (sb-ext:cas *all-threads* old new))) (return)))))))
+(defun update-all-threads (addr thread)
+  (flet ((insert ()
+           (barrier (:read))
+           (let ((old *all-threads*))
+             (loop
+               (aver (not (avl-find addr old)))
+               (let ((new (avl-insert old addr thread)))
+                 (when (eq old (setq old (sb-ext:cas *all-threads* old new))) (return)))))))
+    #-win32 (insert)
+    #+win32
+    (with-system-mutex ((thread-storage-lock thread))
+      (insert)
+      ;; Either we see the new sampling default or the profiler sees THREAD
+      ;; and updates its flag under this lock. Do not overwrite that in RUN.
+      (barrier (:memory))
+      (when (eq *profiled-threads* ':all)
+        (alien-funcall (extern-alien "win32_sprof_set_sampling" (function void unsigned int))
+                       addr 1)))))
 
 (defun %thread-from-tid (os-tid)
   (declare (type (unsigned-byte 32) os-tid))
@@ -2036,27 +2043,20 @@ session."
       ;; there is no real harm in reading the memory.  In this state the pthread library
       ;; will usually return ESRCH if you try to use the pthread id - it's a valid
       ;; pointer, but it knows that it has no underlying OS thread.
-      (let ((sprof-data
-             (with-tls-lock (thread)
-               (when sem ; ordinary lisp thread, not FOREIGN-THREAD
-                 (setf (thread-startup-info thread) c-thread))
-               ;; Accept no further interruptions. Other threads can't add new ones to the queue
-               ;; as doing so requires grabbing the per-thread mutex which we currently own.
-               ;; Deferrable signals are masked at this point, but it is best to tidy up
-               ;; any stray data such as captured closure values.
-               (setf (thread-interruptions thread) nil
-                     (thread-primitive-thread thread) 0)
-               (setf *sprof-enable* 0)
-               ;; Take ownership of sb-sprof profile, and nullify the data slot.
-               ;; This doesn't need to synchronize with the signal handler, which is
-               ;; effectively disabled now, but does synchronize via THREAD-STORAGE-LOCK
-               ;; with any other thread trying to read this thread's data.
-               (shiftf (sap-ref-word (descriptor-sap c-thread)
-                                     (ash sb-vm:thread-sprof-data-slot sb-vm:word-shift))
-                       0))))
-        ;; Atomically transfer sprof results to the global pool.
-        (when (/= sprof-data 0)
-          (sb-ext:atomic-push (cons (int-sap sprof-data) thread) *sprof-data*)))
+      (with-tls-lock (thread)
+        (when sem ; ordinary lisp thread, not FOREIGN-THREAD
+          (setf (thread-startup-info thread) c-thread))
+        ;; No more interruptions can be queued once PRIMITIVE-THREAD is zero.
+        (setf (thread-interruptions thread) nil
+              (thread-primitive-thread thread) 0
+              *sprof-enable* 0)
+        ;; Publish under the lock: a profiler which finds the thread dead
+        ;; must find its buffer on *SPROF-DATA* instead.
+        (let ((data (shiftf (sap-ref-word (descriptor-sap c-thread)
+                                         (ash sb-vm:thread-sprof-data-slot sb-vm:word-shift))
+                            0)))
+          (unless (zerop data)
+            (sb-ext:atomic-push (cons (int-sap data) thread) *sprof-data*))))
       ;; After making the thread dead, remove from session. If this were done first,
       ;; we'd just waste time moving the thread into SESSION-THREADS (if it wasn't there)
       ;; only to remove it right away.
@@ -2150,6 +2150,7 @@ session."
                      ;; on just a subset of threads. Ideally we'd add to the blocked mask
                      ;; right now, but it suffices to just leave the enabling bit at its default
                      ;; of 0; at worst, one undesired signal would be received.
+                     #-win32
                      (when (eq *profiled-threads* :all)
                        (setf *sprof-enable* 1))
                      (unmask-signals)
@@ -2336,7 +2337,11 @@ terminates the thread."
             (sb-thread::call-with-system-mutex #'thunk *make-thread-lock*)))
       (unless created ; Remove side-effects of trying to create
         (delete-from-all-threads (sap-int thread-sap))
-        (free-thread-struct thread-sap)))
+        ;; A profiler may still be walking the old *ALL-THREADS* tree.
+        (with-tls-lock (thread)
+          (setf (thread-primitive-thread thread) 0))
+        (alien-funcall (extern-alien "free_unstarted_thread" (function void system-area-pointer))
+                       thread-sap)))
     (with-pinned-objects (saved-sigmask)
       (sb-unix::pthread-sigmask sb-unix::SIG_SETMASK saved-sigmask nil))
     (if created thread (error "Could not create new OS thread."))))

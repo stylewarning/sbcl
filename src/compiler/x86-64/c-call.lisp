@@ -967,7 +967,10 @@ Floats are passed in integer registers."
                                1 ;; hidden pointer register saved on the stack
                                0)))
                  return-slot-count
-                 (1+ return-slot-count))))
+                 (1+ return-slot-count)))
+           (frame-bytes (* (+ arg-slot-count return-slot-count-aligned
+                              (if large-struct-return-p 1 0))
+                           n-word-bytes)))
       (symbol-macrolet ((stack-args-offset (* (+ 1 arg-slot-count stack-argument-count
                                                  (if large-struct-return-p 1 0))
                                               n-word-bytes)))
@@ -1146,6 +1149,9 @@ Floats are passed in integer registers."
               ;; Make new frame
               (inst push rbp)
               (inst mov  rbp rsp)
+              ;; Win64's profiler needs to find the native caller's return PC
+              ;; above the variable-size argument and result areas.
+              #+win32 (inst push frame-bytes)
               #+win32 (inst sub rsp #x20)
               #+win32 (inst and rsp #x-20)
               ;; Call
@@ -1213,11 +1219,7 @@ Floats are passed in integer registers."
           ;; Pop the arguments and the return value from the stack to get
           ;; the return address at top of stack.
 
-          (inst add rsp (* (+ arg-slot-count return-slot-count-aligned
-                              (if large-struct-return-p
-                                  1
-                                  0))
-                           n-word-bytes))
+          (inst add rsp frame-bytes)
           ;; Return
           (inst ret)))
       (finalize-segment segment)
