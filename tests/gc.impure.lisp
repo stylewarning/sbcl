@@ -452,6 +452,14 @@
     (values n tot-bytes))))
 (compile 'code-iterator)
 
+#+mark-region-gc
+(with-test (:name :find-newly-compiled-code)
+  (let* ((fn (compile nil '(lambda (x) (logxor (the fixnum x) 42))))
+         (code (sb-kernel:fun-code-header fn)))
+    (assert (eq code (sb-vm:code-from-serialno (sb-kernel:%code-serialno code))))
+    (sb-ext:gc)
+    (assert (eq code (sb-vm:code-from-serialno (sb-kernel:%code-serialno code))))))
+
 (with-test (:name :code-iteration-fast
                   :broken-on :mark-region-gc
                   :skipped-on :gc-stress)

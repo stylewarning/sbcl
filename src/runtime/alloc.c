@@ -376,6 +376,11 @@ lispobj alloc_code_object(unsigned total_words, unsigned boxed)
     search for a code object allocated after this one skips the
     correct amount */
     code->header = ((uword_t)total_words << CODE_HEADER_SIZE_SHIFT) | CODE_HEADER_WIDETAG;
+#ifdef LISP_FEATURE_MARK_REGION_GC
+    /* MAP-CODE-OBJECTS needs to find freshly compiled code by serial number
+     * even if no GC has yet populated the allocation bitmap for this line. */
+    set_allocation_bit_mark(code);
+#endif
     result = mutex_release(&code_allocator_lock);
     gc_assert(result);
 
