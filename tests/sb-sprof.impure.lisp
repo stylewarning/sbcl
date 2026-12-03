@@ -754,10 +754,16 @@
                                          :threads (list sb-thread:*current-thread*))
                  (dotimes (i 4) (sprof-run-counter code)))
                (sprof-result)
-               (assert (sprof-some-trace
-                        (lambda (frames)
-                          (and (integerp (car frames)) (<= base (car frames) (+ base 15))
-                               (member 'sprof-run-counter (cdr frames)))))))
+               (let (jit-trace)
+                 (assert (sprof-some-trace
+                          (lambda (frames)
+                            (when (and (integerp (car frames)) (<= base (car frames) (+ base 15)))
+                              (setf jit-trace frames)
+                              (member 'sprof-run-counter (cdr frames)))))
+                         () "No JIT sample with SPROF-RUN-COUNTER: entry #x~X, ~D samples, ~
+                             example JIT trace (innermost first): ~S"
+                         base sb-sprof::trace-count
+                         (subseq jit-trace 0 (min 8 (length jit-trace))))))
           (assert (= 1 (sprof-free-counter code)))))))
 
   (with-test (:name :windows-sprof-concurrent-allocation)

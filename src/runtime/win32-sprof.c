@@ -20,6 +20,8 @@ struct stack_reader {
     uword_t low, high;
     char* copy;
     STACKFRAME64 frame;
+    DWORD64 image;
+    RUNTIME_FUNCTION function;
 };
 
 static int read_stack(struct stack_reader* reader, uword_t address,
@@ -53,16 +55,24 @@ static BOOL CALLBACK read_memory(HANDLE token, DWORD64 address, PVOID buffer,
     return ok;
 }
 
+static int current_function_p(struct stack_reader* reader, DWORD64 pc)
+{
+    DWORD64 rva = pc - reader->image;
+    return rva >= reader->function.BeginAddress && rva < reader->function.EndAddress;
+}
+
 static PVOID CALLBACK function_table(HANDLE token, DWORD64 pc)
 {
-    (void)token;
+    struct stack_reader* reader = (void*)token;
+    if (current_function_p(reader, pc)) return &reader->function;
     DWORD64 base;
     return RtlLookupFunctionEntry(pc, &base, NULL);
 }
 
 static DWORD64 CALLBACK module_base(HANDLE token, DWORD64 pc)
 {
-    (void)token;
+    struct stack_reader* reader = (void*)token;
+    if (current_function_p(reader, pc)) return reader->image;
     /* A registered function table's RVAs need not be relative to a PE
      * image (or even to the start of its VirtualAlloc reservation). */
     DWORD64 base;
@@ -71,6 +81,33 @@ static DWORD64 CALLBACK module_base(HANDLE token, DWORD64 pc)
     MEMORY_BASIC_INFORMATION info;
     return VirtualQuery((void*)pc, &info, sizeof info) && info.Type == MEM_IMAGE
         ? (DWORD64)info.AllocationBase : 0;
+}
+
+static int prepare_dbghelp_function(struct stack_reader* reader, DWORD64 image,
+                                    PRUNTIME_FUNCTION entry)
+{
+    RUNTIME_FUNCTION* f = &reader->function;
+    DWORD read;
+    if (!read_memory((HANDLE)reader, (DWORD64)entry, f, sizeof *f, &read) || read != sizeof *f)
+        return 0;
+    reader->image = image;
+    /* Server 2022 DbgHelp treats BeginAddress == 0 as a leaf, even with a
+     * valid table entry. For plain unwind info all RVAs are in this record:
+     * shift its base by one DWORD, keeping every absolute address unchanged.
+     * Never rebase opaque or chained data containing additional RVAs. */
+    const DWORD bias = sizeof(DWORD);
+    BYTE version_flags;
+    if (!f->BeginAddress && !(f->UnwindData & (bias-1)) && image >= bias
+        && f->EndAddress <= UINT32_MAX-bias && f->UnwindData <= UINT32_MAX-bias
+        && read_memory((HANDLE)reader, image + f->UnwindData, &version_flags, 1, &read)
+        && read == 1 && (version_flags == 1 || version_flags == 2)) {
+        reader->image -= bias;
+        f->BeginAddress = bias;
+        f->EndAddress += bias;
+        f->UnwindData += bias;
+        reader->frame.AddrPC.Offset = 0; /* Discard DbgHelp's prior lookahead. */
+    }
+    return 1;
 }
 
 /* call_into_lisp_ (x86-64-assem.S) saves the C caller's RBP, then its R15,
@@ -134,6 +171,7 @@ static int native_frame_step(struct stack_reader* reader, CONTEXT* registers,
         registers->Rsp = sp + N_WORD_BYTES;
     } else if (reader->copy) {
         /* There is only one timer thread. Allocators never enter DbgHelp. */
+        if (!prepare_dbghelp_function(reader, image, function)) return 0;
         STACKFRAME64* frame = &reader->frame;
         /* Continue only at the exact cursor returned by StackWalk64. Any
          * intervening manual frame step has advanced RSP since then. */

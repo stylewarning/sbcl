@@ -69,7 +69,8 @@
 ;;;; cause missed deadlines. Longer runs and larger intervals help; the
 ;;;; report exposes capture failures, missed samples, and snapshot limits.
 ;;;; Bounded snapshots and missing native unwind information can truncate
-;;;; traces; this is not a complete PDB-based foreign stack unwinder.
+;;;; traces. Older DbgHelp versions may also truncate zero-RVA JIT entries
+;;;; with chained or language-specific unwind data.
 
 (in-package #:sb-sprof)
 
